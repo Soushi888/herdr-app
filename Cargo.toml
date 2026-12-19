@@ -89,6 +89,9 @@ gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 rquickjs = { path = "crates/herdr-shell/rquickjs-compat" }
+# gpui-webview (feature webview) pulls gpui-kit from crates.io, which would bring a second gpui-base and register
+# every action twice at start-up; it gets our copy.
+gpui-base = { path = "vendor/gpui-kit/crates/base" }
 # Our copy: an idle window stops waking every vsync (patches marked HERDR:).
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 # Our copy: snapping a maximized window to a half kept its old size (HERDR:).

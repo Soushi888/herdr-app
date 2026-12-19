@@ -3247,49 +3247,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui-base"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "604d277dd339c63d13a3016d22a84622cc7511fdfd8e88573c0709088ede3500"
-dependencies = [
- "aho-corasick",
- "anyhow",
- "ashpd",
- "async-channel",
- "data-url",
- "futures",
- "gpui-pre",
- "gpui-pre-macros",
- "gpui-pre-sum-tree",
- "html5ever 0.27.0",
- "instant",
- "itertools 0.13.0",
- "jiff",
- "lsp-types",
- "markdown",
- "markup5ever_rcdom",
- "num-traits",
- "objc2 0.6.4",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "raw-window-handle",
- "regex",
- "ropey",
- "schemars",
- "serde",
- "serde_json",
- "smallvec",
- "smol",
- "sys-locale",
- "tracing",
- "unicode-bidi",
- "unicode-linebreak",
- "unicode-segmentation",
- "web-time",
- "windows 0.58.0",
-]
-
-[[package]]
 name = "gpui-fast"
 version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3637,7 +3594,7 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60c0655c4af9fe268693531ebfe6d322809e7771e8a5cd5faceca358d479dd90"
 dependencies = [
- "gpui-base 0.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui-base",
  "gpui-fast-platform",
  "gpui-pre",
  "gpui-pre-macros",
@@ -4326,7 +4283,7 @@ dependencies = [
  "base64",
  "fancy-regex 0.19.2",
  "ghostty-sys",
- "gpui-base 0.11.0",
+ "gpui-base",
  "gpui-pre",
  "gpui-pre-linux",
  "gpui-pre-macos",
@@ -4369,7 +4326,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "cap-std",
- "gpui-base 0.11.0",
+ "gpui-base",
  "gpui-fps",
  "gpui-pre",
  "gpui-pre-platform",
@@ -4871,9 +4828,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
 dependencies = [
  "cfg-if",
- "js-sys",
- "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
