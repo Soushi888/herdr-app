@@ -11,6 +11,8 @@ mod movable;
 mod pane_drag;
 mod pane_size;
 mod titlebar;
+#[cfg(all(target_os = "linux", feature = "webview"))]
+mod webview_pane;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
@@ -67,6 +69,20 @@ fn separator_line(row: bool, width: f32, color: Hsla, top: f32) -> Div {
         .when(row && top == 0.0, |d| d.h_full())
         .when(row && top > 0.0, |d| d.absolute().top(px(top)).bottom_0())
         .when(!row, |d| d.h(px(width)).w_full())
+}
+
+/// A mod's props, checked before a pane or tab is made for it: the `webview` mod shows local pages only.
+#[cfg(all(target_os = "linux", feature = "webview"))]
+fn check_mod_props(name: &str, props: &Value) -> Result<(), String> {
+    if name == crate::webview::MOD {
+        crate::webview::props_url_here(props).map_err(|refusal| refusal.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "linux", feature = "webview")))]
+fn check_mod_props(_name: &str, _props: &Value) -> Result<(), String> {
+    Ok(())
 }
 
 fn c(name: &str) -> Hsla {
@@ -535,6 +551,9 @@ pub struct AppWindow {
     terms: HashMap<String, Term>,
     /// Mod copies by slot (block id, `<stack>#header`, or `overlay:<id>`).
     copies: HashMap<String, Copy>,
+    /// Native views of the `webview` mod's panes (Linux, `webview` feature).
+    #[cfg(all(target_os = "linux", feature = "webview"))]
+    webviews: webview_pane::Webviews,
     overlays: Vec<Overlay>,
     toast_scroll: ScrollHandle,
     folders: BTreeMap<String, Found>,
@@ -677,6 +696,8 @@ impl AppWindow {
             model: Model::default(),
             terms: HashMap::new(),
             copies: HashMap::new(),
+            #[cfg(all(target_os = "linux", feature = "webview"))]
+            webviews: Default::default(),
             overlays: Vec::new(),
             toast_scroll: ScrollHandle::new(),
             folders: mods::scan(&BTreeMap::new()),
@@ -1897,6 +1918,13 @@ impl AppWindow {
         let gone: Vec<_> = self.copies.iter().filter(|(slot, copy)| owned.get(*slot).is_none_or(|inst| *inst != copy.inst)).map(|(slot, _)| slot.clone()).collect();
         for slot in gone {
             self.remove_copy(&slot, window, cx);
+        }
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        {
+            let is_webview = |inst: &Instance| inst.name == crate::webview::MOD;
+            let shown: Vec<(String, Value)> = mods_visible.iter().filter(|(_, inst)| is_webview(inst)).map(|(slot, inst)| (slot.clone(), inst.props.clone())).collect();
+            let alive: HashSet<String> = owned.iter().filter(|(_, inst)| is_webview(inst)).map(|(slot, _)| slot.clone()).collect();
+            self.webviews.sync(&shown, &alive, window, cx);
         }
         let want: HashMap<String, Instance> = mods_visible.into_iter().collect();
         for (slot, inst) in want {
@@ -3174,6 +3202,7 @@ impl AppWindow {
         if self.view_mod(&m).is_none() {
             return Err(format!("no mod {m:?} in mods/"));
         }
+        check_mod_props(&m, &props)?;
         let machine = self.machine_of(&space);
         self.require_document(machine.as_deref())?;
         let (ctx, pane) = (self.model.fresh_id_on("tb", machine.as_deref()), self.model.fresh_id_on("p", machine.as_deref()));
@@ -3214,6 +3243,7 @@ impl AppWindow {
         if self.view_mod(&name).is_none() {
             return Err(format!("no mod {name:?} in mods/"));
         }
+        check_mod_props(&name, &props)?;
         let machine = self.model.space_of(&target).and_then(|s| s.machine.clone());
         self.require_document(machine.as_deref())?;
         let new = self.model.fresh_id_on("p", machine.as_deref());
@@ -3537,6 +3567,10 @@ impl AppWindow {
         if let Some(arg) = crate::commands::missing(command, &args) {
             return json!({ "error": format!("{name} needs {arg}") });
         }
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        if name == "webview.open" {
+            return self.webview_open(&args, person, reply, window, cx);
+        }
         if person {
             crate::telemetry::command(command.name);
         }
@@ -3572,6 +3606,22 @@ impl AppWindow {
         self.dispatch(name, &args, person, window, cx);
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
+    }
+
+    /// `webview.open`: a `webview` pane for a local page, as a new tab or beside the focused pane.
+    #[cfg(all(target_os = "linux", feature = "webview"))]
+    fn webview_open(&mut self, args: &Value, person: bool, reply: &mut Option<std::sync::mpsc::Sender<Value>>, window: &mut Window, cx: &mut Context<Self>) -> Value {
+        let url = match crate::webview::check(Self::arg(args, "url").unwrap_or_default(), &mods::home()) {
+            Ok(url) => url,
+            Err(refusal) => return json!({ "error": refusal.to_string() }),
+        };
+        let props = json!({ "url": url.as_str() });
+        let title = Self::arg(args, "name").map(str::to_owned).unwrap_or_else(|| url.host_str().unwrap_or("page").to_owned());
+        match Self::arg(args, "place").unwrap_or("tab") {
+            "tab" => self.run_command("tab.new", json!({ "mod": crate::webview::MOD, "props": props, "name": title }), person, reply, window, cx),
+            direction @ ("right" | "down") => self.run_command("pane.split", json!({ "direction": direction, "mod": crate::webview::MOD, "props": props }), person, reply, window, cx),
+            other => json!({ "error": format!("webview.open place is \"tab\", \"right\" or \"down\", not {other:?}") }),
+        }
     }
 
     fn split_axis(args: &Value) -> Result<Axis, String> {
@@ -5403,6 +5453,8 @@ impl AppWindow {
                 }
                 None => div().into_any_element(),
             },
+            #[cfg(all(target_os = "linux", feature = "webview"))]
+            Content::Mod { name, .. } if name == crate::webview::MOD && self.webviews.owns(&n.id) => self.render_webview(&n.id, cx),
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
                 Some(addr) => match self.agent_view(&n.id, &addr) {
@@ -5459,6 +5511,33 @@ impl AppWindow {
                     body
                 }
             },
+        }
+    }
+
+    /// A `webview` pane: its page, or why there is none. A click on it focuses the pane, like a mod's.
+    #[cfg(all(target_os = "linux", feature = "webview"))]
+    fn render_webview(&self, slot: &str, cx: &mut Context<Self>) -> AnyElement {
+        let id = slot.to_owned();
+        let el = div().size_full().capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+            if this.focused_pane.as_deref() != Some(id.as_str()) && this.model.tab_of(&id).is_some() {
+                this.model.focus_pane(&id);
+                this.focused_pane = Some(id.clone());
+                this.publish(cx);
+                this.save();
+                cx.notify();
+            }
+        }));
+        match self.webviews.body(slot) {
+            Some(webview_pane::Body::Page(view)) => el.child(view.clone()).into_any_element(),
+            Some(webview_pane::Body::Refused(why)) => el
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(settings::z(16.0))
+                .text_color(c("dim"))
+                .child(why.to_owned())
+                .into_any_element(),
+            None => el.into_any_element(),
         }
     }
 

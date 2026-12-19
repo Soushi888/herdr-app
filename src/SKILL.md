@@ -53,6 +53,9 @@ herdr-app do agent.focus --terminal t7
 herdr-app do agent.select --index 3
 ```
 
+A Linux build made with the `webview` feature also has `webview.open --url http://127.0.0.1:PORT/page.html`,
+which shows a local page (loopback or a file under home, nothing else) in a pane of its own.
+
 `agent.select` uses the same navigation order as `agent.next` (1 = first).
 In `keys.json`, `agent.select:3` selects the third agent in that order.
 

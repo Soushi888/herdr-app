@@ -39,6 +39,8 @@ mod terminal;
 mod update;
 mod update_notes;
 mod vt;
+#[cfg(any(test, all(target_os = "linux", feature = "webview")))]
+mod webview;
 mod win32_keys;
 mod window;
 mod wsl;

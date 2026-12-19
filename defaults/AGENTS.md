@@ -887,6 +887,14 @@ The main ones:
   (personal tree edits; on shipped layouts only click/look fields change),
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
+- Webview (Linux builds made with the `webview` feature, on X11 or XWayland; `herdr.commands()`
+  lists `webview.open` only there): `webview.open {url, place?, name?}` shows a page in a
+  webview pane, as a new tab (`place` `"tab"`, the default; named `name`, else the page's host)
+  or `"right"` / `"down"` of the focused pane. Only local pages open: `http(s)://127.0.0.1:<port>/`,
+  `localhost`, `[::1]`, or a `file:` URL under the person's home. Any other address is refused
+  with an error, and so is a link from the page to one. A mod can ask for the same pane with
+  `tab.new` or `pane.split` and `mod: "webview"`, `props: { url }`. No address bar, history or
+  sign-in yet; a page's popups and dialogs in Herdr are drawn under the page.
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}` (open or raise the movable Settings window and optionally select a section)
   (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
   `app.check_updates` (check on demand, including when automatic checks are off), `app.download_update` (stage a release reported by `updates().app.available`), `app.update_core` (a newer herdr-core of this generation, terminals kept;

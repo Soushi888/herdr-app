@@ -15,6 +15,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# A webview pane for local pages (Linux, X11 or XWayland only): `webview.open`.
+webview = ["dep:gpui-webview", "dep:wry"]
+
 [dependencies]
 ghostty-sys = { path = "crates/ghostty-sys" }
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["render-to-image"] }
@@ -36,6 +40,7 @@ unicode-bidi = "0.3.18"
 fancy-regex = "0.19"
 regex = "1"
 notify = "7"
+url = "2"
 sha2 = "0.10"
 
 [[test]]
@@ -56,6 +61,8 @@ tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_linux = { package = "gpui-pre-linux", version = "=0.3.14", features = ["render-to-image"] }
+gpui-webview = { version = "=0.11.0", optional = true }
+wry = { package = "lb-wry", version = "0.53.3", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

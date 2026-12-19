@@ -19,6 +19,10 @@ fn walk(dir: &Path, base: &Path, root: &Path, out: &mut Vec<String>) {
             let path = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
             println!("cargo:rerun-if-changed={path}");
             let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            // Only builds with the webview feature (Linux) install its placeholder mod.
+            if path.starts_with("defaults/mods/webview/") {
+                out.push("    #[cfg(all(target_os = \"linux\", feature = \"webview\"))]".into());
+            }
             out.push(format!("    ({rel:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))),"));
         }
     }
