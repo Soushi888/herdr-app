@@ -824,6 +824,23 @@ impl AppWindow {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
             }
         }));
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        {
+            // A link in a webview pane to another local page: a new tab, as `webview.open` makes it.
+            let tabs = w.webviews.tab_requests();
+            w._tasks.push(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(url) = tabs.recv().await {
+                    let opened = this.update_in(cx, |this, window, cx| {
+                        this.run_command("webview.open", json!({ "url": url, "place": "tab" }), true, &mut None, window, cx)
+                    });
+                    match opened {
+                        Ok(reply) if reply.get("error").is_some() => tracing::warn!("webview: link not opened: {reply}"),
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
         if let Some(events) = w.file_events.clone() {
             w._tasks.push(cx.spawn_in(window, async move |this, cx| {
                 while let Ok(mut changed) = events.changes.recv().await {

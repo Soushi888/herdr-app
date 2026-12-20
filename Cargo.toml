@@ -17,7 +17,7 @@ publish.workspace = true
 
 [features]
 # A webview pane for local pages (Linux, X11 or XWayland only): `webview.open`.
-webview = ["dep:gpui-webview", "dep:wry"]
+webview = ["dep:gpui-webview", "dep:wry", "dep:webkit2gtk"]
 
 [dependencies]
 ghostty-sys = { path = "crates/ghostty-sys" }
@@ -63,6 +63,8 @@ tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", 
 gpui_linux = { package = "gpui-pre-linux", version = "=0.3.14", features = ["render-to-image"] }
 gpui-webview = { version = "=0.11.0", optional = true }
 wry = { package = "lb-wry", version = "0.53.3", optional = true }
+# The same WebKitGTK binding wry uses, to decide navigations ourselves: wry's handler sees only the URI, not the frame.
+webkit2gtk = { version = "=2.0.1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

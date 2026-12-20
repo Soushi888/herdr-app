@@ -76,13 +76,44 @@ pub fn props_url_here(props: &Value) -> Result<Url, Refusal> {
     props_url(props, &crate::mods::home())
 }
 
-/// Whether a page already shown may go to `target`: another local page, a `blob:` URL it made
-/// itself, or `about:blank`.
-pub fn may_navigate(target: &str, home: &Path) -> bool {
-    match target.strip_prefix("blob:") {
-        Some(origin) => check(origin, home).is_ok(),
-        None => target == "about:blank" || check(target, home).is_ok(),
+/// What a link or navigation inside a webview pane asks for, decided from where it points.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Link {
+    /// The page the pane already shows (a `#fragment` move, a reload), a `blob:` URL it made
+    /// itself, or `about:blank`: the pane navigates in place.
+    SamePage,
+    /// Another local page (loopback, or a file under home): it opens in a new webview tab.
+    OtherLocalPage(Url),
+    /// An http or https page on another host: it goes to the system browser. Nothing else does.
+    External(Url),
+    /// Anything else (other schemes, credentials, files outside home): nothing happens.
+    Refused,
+}
+
+/// Where a navigation from the page at `current` to `target` goes. Pure: it opens nothing.
+pub fn classify(target: &str, current: &Url, home: &Path) -> Link {
+    if let Some(origin) = target.strip_prefix("blob:") {
+        return if check(origin, home).is_ok() { Link::SamePage } else { Link::Refused };
     }
+    if target == "about:blank" {
+        return Link::SamePage;
+    }
+    match check(target, home) {
+        Ok(url) if without_fragment(&url) == without_fragment(current) => Link::SamePage,
+        Ok(url) => Link::OtherLocalPage(url),
+        // `check` refused the host: an http(s) page elsewhere is the system browser's.
+        Err(Refusal::NotLoopback(_)) => match Url::parse(target.trim()) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => Link::External(url),
+            _ => Link::Refused,
+        },
+        Err(_) => Link::Refused,
+    }
+}
+
+fn without_fragment(url: &Url) -> Url {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    url
 }
 
 #[cfg(test)]
@@ -185,16 +216,105 @@ mod tests {
         assert!(props_url(&json!({"url": "https://example.com"}), &home).is_err());
     }
 
+    fn current() -> Url {
+        Url::parse("http://127.0.0.1:4401/board.html").unwrap()
+    }
+
+    fn classify_here(target: &str) -> Link {
+        classify(target, &current(), &home())
+    }
+
+    fn url(raw: &str) -> Url {
+        Url::parse(raw).unwrap()
+    }
+
     #[test]
-    fn a_page_only_navigates_to_local_pages() {
+    fn the_page_itself_stays_in_place() {
+        for target in [
+            "http://127.0.0.1:4401/board.html",
+            "http://127.0.0.1:4401/board.html#card-3",
+            "http://127.0.0.1:4401/board.html#",
+            "about:blank",
+            "blob:http://127.0.0.1:4401/8a1b",
+        ] {
+            assert_eq!(classify_here(target), Link::SamePage, "{target}");
+        }
+        // A query string or another path is another page.
+        assert_eq!(classify_here("http://127.0.0.1:4401/board.html?x=1"), Link::OtherLocalPage(url("http://127.0.0.1:4401/board.html?x=1")));
+    }
+
+    #[test]
+    fn another_local_page_opens_in_a_new_tab() {
+        for target in [
+            "http://127.0.0.1:4401/other.html",
+            "http://127.0.0.1:4401/other.html#card-3",
+            "http://127.0.0.1:4402/board.html",
+            "http://localhost:4401/board.html",
+            "http://[::1]:4401/",
+            "https://localhost/",
+        ] {
+            assert_eq!(classify_here(target), Link::OtherLocalPage(url(target)), "{target}");
+        }
         let home = home();
-        assert!(may_navigate("http://127.0.0.1:4401/other.html#card-3", &home));
-        assert!(may_navigate("about:blank", &home));
-        assert!(may_navigate("blob:http://127.0.0.1:4401/8a1b", &home));
-        assert!(!may_navigate("blob:http://127.0.0.1.evil.com/8a1b", &home));
-        assert!(!may_navigate("blob:https://example.com/8a1b", &home));
-        assert!(!may_navigate("https://example.com/", &home));
-        assert!(!may_navigate("http://localhost.evil.com/", &home));
-        assert!(!may_navigate("javascript:alert(1)", &home));
+        let file = Url::from_file_path(home.join("boards/a.html")).unwrap();
+        assert_eq!(classify(file.as_str(), &current(), &home), Link::OtherLocalPage(file));
+    }
+
+    #[test]
+    fn an_external_http_page_goes_to_the_system_browser() {
+        for target in [
+            "https://example.com/",
+            "http://example.com/a?b=c#d",
+            "https://herdr.dev/",
+            "http://localhost.evil.com/",
+            "http://127.0.0.1.evil.com/",
+            "http://192.168.1.10/",
+            "http://0.0.0.0:8080/",
+            "http://[2001:db8::1]/",
+            "HTTPS://EXAMPLE.COM/",
+        ] {
+            assert!(matches!(classify_here(target), Link::External(_)), "{target}");
+        }
+        assert_eq!(classify_here("https://example.com/"), Link::External(url("https://example.com/")));
+    }
+
+    #[test]
+    fn only_http_and_https_ever_reach_the_system_browser() {
+        for target in [
+            "javascript:alert(1)",
+            "data:text/html,<p>x</p>",
+            "file:///etc/hostname",
+            "file://example.com/etc/hostname",
+            "ftp://example.com/",
+            "mailto:me@example.com",
+            "ssh://example.com/",
+            "custom-scheme://x",
+            "vbscript:x",
+            "blob:https://example.com/8a1b",
+            "blob:http://127.0.0.1.evil.com/8a1b",
+            "-n",
+            "--help",
+            "",
+            "not a url",
+            "example.com",
+        ] {
+            assert_eq!(classify_here(target), Link::Refused, "{target:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_with_credentials_is_refused_everywhere() {
+        for target in ["http://me:pw@example.com/", "https://me@example.com/", "http://me:pw@127.0.0.1:4401/x"] {
+            assert_eq!(classify_here(target), Link::Refused, "{target}");
+        }
+        // The host is example.com, whatever comes before the @.
+        assert!(matches!(classify_here("http://127.0.0.1@evil.com/"), Link::Refused));
+    }
+
+    #[test]
+    fn a_file_outside_home_is_refused_and_one_inside_is_local() {
+        assert_eq!(classify_here("file:///etc/hostname"), Link::Refused);
+        let sneaky = format!("file://{}/boards/../../../../etc/hostname", home().display());
+        assert_eq!(classify_here(&sneaky), Link::Refused);
     }
 }
