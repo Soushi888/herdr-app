@@ -891,7 +891,7 @@ The main ones:
   lists `webview.open` only there): `webview.open {url, place?, name?}` shows a page in a
   webview pane, as a new tab (`place` `"tab"`, the default; named `name`, else the page's file; a page already open in a tab is shown again)
   or `"right"` / `"down"` of the focused pane. Only local pages open: `http(s)://127.0.0.1:<port>/`,
-  `localhost`, `[::1]`, or a `file:` URL under the person's home. Any other address is refused
+  `localhost`, a `.localhost` name, `[::1]`, or a `file:` URL under the person's home. Any other address is refused
   with an error, and so is a link from the page to one. A mod can ask for the same pane with
   `tab.new` or `pane.split` and `mod: "webview"`, `props: { url }`. No address bar, history or
   sign-in yet. Dialogs and popups hide the page while they are open; notifications show over it.

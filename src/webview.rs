@@ -32,7 +32,7 @@ impl fmt::Display for Refusal {
             Self::Malformed => write!(f, "webview url is not a valid URL"),
             Self::Scheme(s) => write!(f, "webview shows http, https and file URLs, not {s:?}"),
             Self::Credentials => write!(f, "webview URLs carry no user name or password"),
-            Self::NotLoopback(h) => write!(f, "webview shows local pages only (127.0.0.1, localhost, ::1 or a file under home), not {h:?}"),
+            Self::NotLoopback(h) => write!(f, "webview shows local pages only (127.0.0.1, localhost, a .localhost name, ::1 or a file under home), not {h:?}"),
             Self::FileOutsideHome => write!(f, "webview shows files under your home folder only"),
             Self::FileUnreadable => write!(f, "webview cannot read that file"),
         }
@@ -47,7 +47,8 @@ pub fn check(raw: &str, home: &Path) -> Result<Url, Refusal> {
     }
     match url.scheme() {
         "http" | "https" => match url.host() {
-            Some(Host::Domain(d)) if d == "localhost" => Ok(url),
+            // A `.localhost` name is this computer too (RFC 6761), and GLib resolves it so without asking any server.
+            Some(Host::Domain(d)) if d == "localhost" || d.ends_with(".localhost") => Ok(url),
             Some(Host::Ipv4(ip)) if ip.is_loopback() => Ok(url),
             Some(Host::Ipv6(ip)) if ip.is_loopback() => Ok(url),
             other => Err(Refusal::NotLoopback(other.map_or_else(String::new, |h| h.to_string()))),
@@ -469,6 +470,7 @@ mod tests {
             "http://127.0.0.1/",
             "http://127.5.6.7:8080/x",
             "http://localhost:3000/",
+            "http://boards.example.localhost:4173/home/me/board.html",
             "http://LOCALHOST:3000/",
             "http://[::1]:5173/",
             "https://localhost/",
@@ -483,6 +485,8 @@ mod tests {
         for raw in [
             "https://example.com/",
             "http://evil.com/",
+            "http://evil-localhost/",
+            "http://boards.localhost.evil.com/",
             "http://localhost.evil.com/",
             "http://127.0.0.1.evil.com/",
             "http://0.0.0.0:8080/",

@@ -91,7 +91,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("mod.open", &[req("name")], "Toggle a mod as the overlay its mod.json describes; calling again closes it."),
     cmd("overlay.close", &[opt("id")], "Close an overlay (default: the top dialog or popup)."),
     #[cfg(all(target_os = "linux", feature = "webview"))]
-    cmd("webview.open", &[req("url"), opt("place"), opt("name")], "Show a local page in a webview pane: a board or design system served on this computer (http://127.0.0.1:<port>/, localhost, [::1]) or a file under your home. As a new tab (place \"tab\", default, named name or the page's file), or \"right\"/\"down\" of the focused pane. Any other address is refused. Linux on X11 or XWayland only, in builds with the webview feature; a mod finds it in herdr.commands()."),
+    cmd("webview.open", &[req("url"), opt("place"), opt("name")], "Show a local page in a webview pane: a board or design system served on this computer (http://127.0.0.1:<port>/, localhost, a .localhost name, [::1]) or a file under your home. As a new tab (place \"tab\", default, named name or the page's file), or \"right\"/\"down\" of the focused pane. Any other address is refused. Linux on X11 or XWayland only, in builds with the webview feature; a mod finds it in herdr.commands()."),
     #[cfg(all(target_os = "linux", feature = "webview"))]
     cmd("webview.browser", &[opt("pane")], "Open the page a webview pane shows, at the place it is scrolled to by its anchor, in the system browser too: pane, else the focused one. The pane stays. In the same builds as webview.open."),
     // The app.
