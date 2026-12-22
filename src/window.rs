@@ -1939,7 +1939,10 @@ impl AppWindow {
         #[cfg(all(target_os = "linux", feature = "webview"))]
         {
             let is_webview = |inst: &Instance| inst.name == crate::webview::MOD;
-            let shown: Vec<(String, Value)> = mods_visible.iter().filter(|(_, inst)| is_webview(inst)).map(|(slot, inst)| (slot.clone(), inst.props.clone())).collect();
+            // The page is a child window above everything the app draws, so a dialog, a popup or an
+            // app screen over it would be open and unseen: pages step aside until it closes.
+            let covered = self.overlays.iter().any(|o| o.kind.modal_keys() || o.frame || o.id == "settings");
+            let shown: Vec<(String, Value)> = mods_visible.iter().filter(|(_, inst)| !covered && is_webview(inst)).map(|(slot, inst)| (slot.clone(), inst.props.clone())).collect();
             let alive: HashSet<String> = owned.iter().filter(|(_, inst)| is_webview(inst)).map(|(slot, _)| slot.clone()).collect();
             self.webviews.sync(&shown, &alive, window, cx);
         }
