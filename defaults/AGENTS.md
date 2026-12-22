@@ -895,7 +895,7 @@ The main ones:
   with an error, and so is a link from the page to one. A mod can ask for the same pane with
   `tab.new` or `pane.split` and `mod: "webview"`, `props: { url }`. No address bar, history or
   sign-in yet. Dialogs and popups hide the page while they are open; notifications show over it.
-  In a page: Ctrl+wheel and Ctrl `+` / `-` / `0` zoom every page, F5 reloads, an image or copied
+  In a page: Ctrl+wheel and Ctrl `+` / `-` / `0` zoom every page, F5 reloads, Ctrl+F finds, an image or copied
   files paste, files drop on it, and a download goes to the downloads folder. No microphone.
   `webview.browser {pane?}` opens the page a pane shows in the system browser too.
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}` (open or raise the movable Settings window and optionally select a section)
