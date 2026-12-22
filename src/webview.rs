@@ -176,28 +176,36 @@ pub fn zoom_key(pressed: &Pressed<'_>) -> bool {
     pressed.ctrl && !pressed.alt && matches!(pressed.typed, Some('+' | '=' | '-' | '0'))
 }
 
-/// Runs in every frame of a page, in our own world: what a browser does around it. A page that handles the wheel or the key
+/// Runs in every frame of a page, in our own world, whose functions the page cannot reach: what a browser does around it. A page that handles the wheel or the key
 /// itself keeps it. `herdrFind` is what the app calls back, in the main frame.
 pub const AROUND: &str = r##"(() => {
   const say = words => window.webkit.messageHandlers.herdr.postMessage(words);
+  // After every listener of the page, on the window too: it is put back last each time, before the event gets there.
+  const last = (type, act) => addEventListener(type, () => {
+    removeEventListener(type, act);
+    addEventListener(type, act, { passive: false });
+  }, { capture: true, passive: false });
+  // `isTrusted`: a person's own gesture, not one a page or a frame in it makes up.
   let turned = 0;
-  addEventListener('wheel', event => {
-    if (!event.ctrlKey || event.defaultPrevented || !event.deltaY) return;
+  last('wheel', event => {
+    if (!event.isTrusted || !event.ctrlKey || event.defaultPrevented || !event.deltaY) return;
     event.preventDefault();
     turned = Math.sign(turned) === Math.sign(event.deltaY) ? turned + event.deltaY : event.deltaY;
     if (Math.abs(turned) >= 40) { say('zoom ' + (turned < 0 ? 1 : -1)); turned = 0; }
-  }, { passive: false });
-  addEventListener('keydown', event => {
-    if (event.defaultPrevented || event.altKey || event.metaKey) return;
+  });
+  last('keydown', event => {
+    if (!event.isTrusted || event.defaultPrevented || event.altKey || event.metaKey) return;
     const key = event.key.toLowerCase();
     const words = key === 'f5' ? 'reload' : !event.ctrlKey ? ''
       : key === 'r' ? 'reload' : key === 'f' && !event.shiftKey ? 'find'
       : key === '+' || key === '=' ? 'zoom 1' : key === '-' ? 'zoom -1' : key === '0' ? 'zoom 0' : '';
     if (words) { event.preventDefault(); say(words); }
   });
-  // WebKit follows a link to a file to save as any link; `blob:` and `data:` ones are saved on the way.
-  addEventListener('click', event => {
-    const link = !event.defaultPrevented && event.composedPath().find(e => e instanceof HTMLAnchorElement && e.hasAttribute('download'));
+  // WebKit follows a link to a file to save as any link; `blob:` and `data:` ones are saved on the way. A page's script may
+  // press it for the person, right after a gesture of theirs.
+  last('click', event => {
+    if (event.defaultPrevented || !(event.isTrusted || navigator.userActivation?.isActive)) return;
+    const link = event.composedPath().find(e => e instanceof HTMLAnchorElement && e.hasAttribute('download'));
     if (link && link.origin === location.origin && link.protocol.startsWith('http')) { event.preventDefault(); say('save ' + link.href); }
   });
   if (window !== top) {
@@ -208,57 +216,73 @@ pub const AROUND: &str = r##"(() => {
 
   // Find in page. WebKit's own search also finds what is typed in our box, and moves the keyboard out of it.
   let bar, box, count, before, hits = [], at = 0;
-  const plain = text => Array.from(text, c => c.length > 1 ? c : (c.normalize('NFD')[0].toLowerCase()[0] ?? c)).join('');
-  // The visible text in one string, a line break between blocks so that no match runs from one to the next.
+  const plain = text => {
+    const low = text.toLowerCase();
+    if (low.length === text.length && !/[^\0-\x7f]/.test(low)) return low;
+    return text.replace(/[^\0-\x7f]/g, c => c.normalize('NFD')[0]).split('').map(c => c.toLowerCase()[0]).join('');
+  };
+  // The visible text in one string as it reads, runs of space as one, a line break between blocks so that no match runs from
+  // one to the next; `who` and `where` say which text node, and where in it, each character is from.
+  let page;
   const read = () => {
-    const nodes = [], starts = [], blocks = new Map();
-    let text = '', last;
-    const block = e => {
-      if (!blocks.has(e)) blocks.set(e, e.parentElement && getComputedStyle(e).display.startsWith('inline') ? block(e.parentElement) : e);
-      return blocks.get(e);
+    const nodes = [], who = [], where = [], styles = new Map();
+    let text = '', last, space = true;
+    const style = e => {
+      if (!styles.has(e)) {
+        const s = getComputedStyle(e);
+        styles.set(e, { block: e.parentElement && s.display.startsWith('inline') ? style(e.parentElement).block : e, pre: s.whiteSpaceCollapse === 'preserve' || s.whiteSpace.startsWith('pre'), seen: e.checkVisibility({ visibilityProperty: true }) });
+      }
+      return styles.get(e);
     };
+    const put = (c, node, at) => { text += c; who.push(node); where.push(at); };
     const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     for (let node; (node = walk.nextNode());) {
-      const parent = node.parentElement;
-      if (!node.data.trim() || !parent.checkVisibility({ visibilityProperty: true })) continue;
-      const own = block(parent);
-      if (last && own !== last) text += '\n';
-      last = own; nodes.push(node); starts.push(text.length); text += node.data;
+      if (!node.parentElement || node.parentElement === bar) continue;
+      const { block, pre, seen } = style(node.parentElement);
+      if (!seen) continue;
+      const n = nodes.push(node) - 1, data = node.data;
+      if (last && block !== last) { put('\n', n, 0); space = true; }
+      last = block;
+      for (let i = 0; i < data.length; i++) {
+        const c = data[i], blank = c === ' ' || c === '\n' || c === '\t' || c === '\r' || c === '\u00a0';
+        if (blank && space && !pre) continue;
+        put(blank ? ' ' : c, n, i);
+        space = blank;
+      }
     }
-    return { nodes, starts, text: plain(text) };
-  };
-  const place = ({ nodes, starts }, offset, end) => {
-    let low = 0, high = starts.length - 1;
-    while (low < high) { const mid = (low + high + 1) >> 1; if (starts[mid] < offset + (end ? 0 : 1)) low = mid; else high = mid - 1; }
-    return [nodes[low], Math.min(offset - starts[low], nodes[low].data.length)];
+    return { nodes, who, where, text: plain(text) };
   };
   const sheet = new CSSStyleSheet();
   sheet.replaceSync('::highlight(herdr-find){background:#ffe08a;color:#111}::highlight(herdr-here){background:#ff9632;color:#111}');
   const clear = () => { hits = []; CSS.highlights.delete('herdr-find'); CSS.highlights.delete('herdr-here'); };
-  const show = () => {
+  const show = move => {
     count.textContent = !box.value ? '' : hits.length ? `${at + 1}/${hits.length}${hits.length === 999 ? '+' : ''}` : '0';
     if (!hits.length) return;
     CSS.highlights.set('herdr-find', new Highlight(...hits));
     const here = new Highlight(hits[at]);
     here.priority = 1;
     CSS.highlights.set('herdr-here', here);
-    hits[at].startContainer.parentElement?.scrollIntoView({ block: 'center', inline: 'nearest' });
+    if (move) hits[at].startContainer.parentElement?.scrollIntoView({ block: 'center', inline: 'nearest' });
   };
-  const find = () => {
+  const find = move => {
+    const old = hits.length ? at : -1, words = plain(box.value).replace(/\s+/g, ' ');
     clear();
-    const words = plain(box.value), page = words && read();
+    if (words) page ??= read();
     for (let i = words ? page.text.indexOf(words) : -1; i >= 0 && hits.length < 999; i = page.text.indexOf(words, i + words.length)) {
-      const range = document.createRange();
-      range.setStart(...place(page, i, false)); range.setEnd(...place(page, i + words.length, true));
+      const range = document.createRange(), end = i + words.length - 1;
+      range.setStart(page.nodes[page.who[i]], page.where[i]);
+      range.setEnd(page.nodes[page.who[end]], page.where[end] + 1);
       hits.push(range);
     }
-    // From what is on screen, not from the top.
-    at = Math.max(0, hits.findIndex(hit => hit.getBoundingClientRect().bottom > 0));
-    show();
+    // From what is on screen, not from the top; and where it was when only the page changed.
+    at = move ? Math.max(0, hits.findIndex(hit => hit.getBoundingClientRect().bottom > 0)) : Math.min(Math.max(old, 0), Math.max(hits.length - 1, 0));
+    show(move);
   };
-  const step = by => { if (hits.length) { at = (at + by + hits.length) % hits.length; show(); } };
+  let later;
+  const watch = new MutationObserver(() => { page = null; clearTimeout(later); later = setTimeout(() => { if (box.value) find(false); }, 300); });
+  const step = by => { if (hits.length) { at = (at + by + hits.length) % hits.length; show(true); } };
   const close = () => {
-    clear(); bar.remove();
+    clear(); bar.remove(); watch.disconnect(); clearTimeout(later); page = null;
     document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== sheet);
     before?.focus?.({ preventScroll: true });
   };
@@ -292,7 +316,7 @@ pub const AROUND: &str = r##"(() => {
     box.setAttribute('aria-label', french ? 'Chercher dans la page' : 'Find in page');
     box.placeholder = french ? 'Chercher' : 'Find';
     let soon;
-    box.oninput = event => { event.stopPropagation(); clearTimeout(soon); soon = setTimeout(find, 80); };
+    box.oninput = event => { event.stopPropagation(); clearTimeout(soon); soon = setTimeout(() => find(true), 80); };
     count = document.createElement('output');
     const button = (label, name, run) => {
       const b = document.createElement('button');
@@ -308,9 +332,10 @@ pub const AROUND: &str = r##"(() => {
       before = document.activeElement;
       document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
       document.documentElement.append(bar);
+      watch.observe(document.body, { childList: true, characterData: true, subtree: true });
     }
     box.focus(); box.select();
-    if (box.value) find();
+    if (box.value) find(true);
   };
 })()"##;
 

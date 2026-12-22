@@ -1,5 +1,5 @@
 //! What a browser does around a page: zoom, reload, find, and saving files. The script (`crate::webview::AROUND`) runs in a
-//! world of its own, which the page can neither call nor fake, and its messages come on a channel of ours: wry's reads the
+//! world of its own, whose functions the page cannot reach, and its messages come on a channel of ours: wry's reads the
 //! page's address as an `http::Uri` and aborts the app on a `file:` one.
 
 use std::cell::Cell;
@@ -45,13 +45,14 @@ pub fn listen(page: &WebView, zooms: async_channel::Sender<i32>, reloading: impl
 }
 
 /// Where a download goes, for wry's handler: it always answers WebKit first, with the folder the app was started in when the
-/// machine names no downloads folder. False past `MOST_SAVED`.
-pub fn place(home: PathBuf) -> impl FnMut(String, &mut PathBuf) -> bool {
+/// machine names no downloads folder. False past `MOST_SAVED`, and `refused` says so to `report_downloads`.
+pub fn place(home: PathBuf, refused: Rc<Cell<bool>>) -> impl FnMut(String, &mut PathBuf) -> bool {
     let mut recent = VecDeque::new();
     move |_, path| {
         *path = super::webview_files::download_to(path, &home);
         let kept = in_time(&mut recent, Instant::now());
         if !kept {
+            refused.set(true);
             tracing::warn!("webview: too many downloads at once, {} is not saved", path.display());
         }
         kept
@@ -60,16 +61,20 @@ pub fn place(home: PathBuf) -> impl FnMut(String, &mut PathBuf) -> bool {
 
 /// Tells `saved` where each download of the page went, or None for one that failed. Not through wry's handler, which calls
 /// every download failed once one has.
-pub fn report_downloads(page: &WebView, saved: async_channel::Sender<Option<PathBuf>>) {
+pub fn report_downloads(page: &WebView, saved: async_channel::Sender<Option<PathBuf>>, refused: Rc<Cell<bool>>) {
     let Some(context) = page.web_context() else { return };
     context.connect_download_started(move |_, download| {
-        let (failed, saved) = (Rc::new(Cell::new(false)), saved.clone());
-        let failure = failed.clone();
+        let (failed, quiet, saved) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)), saved.clone());
+        let (failure, hush, refused) = (failed.clone(), quiet.clone(), refused.clone());
         download.connect_failed(move |_, error| {
             tracing::warn!("webview: a download was not saved: {error}");
             failure.set(true);
+            hush.set(refused.take());
         });
         download.connect_finished(move |download| {
+            if quiet.get() {
+                return;
+            }
             let _ = saved.try_send(download.destination().map(PathBuf::from).filter(|_| !failed.get()));
         });
     });

@@ -27,17 +27,16 @@ impl Focus {
         Self { page, handle, held: Cell::new(None) }
     }
 
-    /// Gives the page the keys, or takes them back. `app_active`: another program's focus is never touched.
-    pub fn hold(&self, on: bool, app_active: bool) {
+    /// Gives the page the keys, or takes them back. `app_active`: another program's focus is never touched. `now` is the
+    /// window X sends the keys to.
+    pub fn hold(&self, on: bool, app_active: bool, now: Option<u32>) {
         if self.held.get() == Some(on) {
             // Coming back to the app gives its own window the focus, and gpui-webview gives the page's a press beside it.
-            if app_active && gtk::grab_get_current().is_none() {
+            let here = now.is_some() && now == xid(self.page.window());
+            let around = now.is_some() && now == container(&self.page);
+            if app_active && if on { !here } else { here || around } {
                 let _ = self.point_x(on);
             }
-            return;
-        }
-        // A menu of the page takes the keys for it: moving the focus would close it.
-        if on && gtk::grab_get_current().is_some() {
             return;
         }
         let Some(window) = self.page.window() else { return };
@@ -68,6 +67,16 @@ impl Focus {
             Ok(())
         })
     }
+}
+
+/// The window X sends the keys to now.
+pub fn focused() -> Option<u32> {
+    with_x(|x| Ok(x.get_input_focus()?.reply()?.focus)).ok()
+}
+
+/// A menu of a page is open and takes the keys for it: moving the focus would close it.
+pub fn menu_open() -> bool {
+    gtk::grab_get_current().is_some()
 }
 
 fn xid(window: Option<gdk::Window>) -> Option<u32> {

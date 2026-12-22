@@ -1072,7 +1072,13 @@ impl X11Client {
                 self.enable_ime();
             }
             // HERDR: the focus went to a window inside ours (a webview page): the app is still the active one.
-            Event::FocusOut(event) if event.detail == xproto::NotifyDetail::INFERIOR => {}
+            Event::FocusOut(event) if event.detail == xproto::NotifyDetail::INFERIOR => {
+                let mut state = self.0.borrow_mut();
+                if let Some(compose_state) = state.compose_state.as_mut() {
+                    compose_state.reset();
+                }
+                state.pre_edit_text.take();
+            }
             Event::FocusOut(event) => {
                 let window = self.get_window(event.event)?;
                 window.set_active(false);

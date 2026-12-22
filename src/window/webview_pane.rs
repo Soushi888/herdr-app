@@ -8,9 +8,9 @@
 //! other. This module owns the native views: it makes one when such a pane is shown, hides it while
 //! its tab is not shown, and drops it with its pane.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -119,7 +119,7 @@ fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_ch
             if !answer.is_mime_type_supported() {
                 // An answer no page can show, an archive or a spreadsheet, is a file to save.
                 decision.download();
-            } else if own.take() || route(&to, &current, &home, &tabs) {
+            } else if (own.take() && !matches!(classify(&to, &current, &home), Link::Refused | Link::External(_))) || route(&to, &current, &home, &tabs) {
                 decision.use_();
             } else {
                 decision.ignore();
@@ -142,11 +142,12 @@ fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_ch
             // The page itself, wherever its own script took its address since.
             own.set(true);
             decision.use_();
-        } else if frame.is_some() || pressed_in_frame {
-            decision.use_();
         } else if link && matches!(scheme.as_str(), "blob" | "data") {
             // A page saves what it drew (a figure, an export) through such an address, and shows nothing by one.
             decision.download();
+        } else if frame.is_some() || pressed_in_frame {
+            own.set(false);
+            decision.use_();
         } else if !link && matches!(scheme.as_str(), "http" | "https" | "blob" | "data" | "about") {
             if !action.is_redirect() {
                 own.set(matches!(classify(&to, &current, &home), Link::SamePage));
@@ -172,10 +173,17 @@ fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>, clipboar
     use wry::WebViewExtUnix;
     // Whether the key being given is new to the page, rather than one WebKit hands back.
     let fresh = Rc::new(Cell::new(false));
-    let (unread, last) = (fresh.clone(), Cell::new((0, 0)));
+    let (unread, given) = (fresh.clone(), RefCell::new(VecDeque::from([(0, 0); 64])));
     view.raw().webview().connect_key_press_event(move |page, event| {
         let this = (event.time(), event.hardware_keycode());
-        fresh.set(last.replace(this) != this);
+        // Several, since two can be on their way back at once; none is ever given a third time.
+        let mut given = given.borrow_mut();
+        fresh.set(!given.contains(&this));
+        if fresh.get() {
+            given.pop_front();
+            given.push_back(this);
+        }
+        drop(given);
         let (state, key) = (event.state(), event.keyval());
         let name = key.to_lower().name();
         let pressed = Pressed {
@@ -257,7 +265,7 @@ fn watch_failure(view: &WebView) -> Rc<Cell<bool>> {
     failed
 }
 
-fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>, keys: &async_channel::Sender<Keystroke>, zooms: &async_channel::Sender<i32>, zoom: f64, saved: &async_channel::Sender<Option<PathBuf>>, clipboard: &mut Option<Clipboard>, window: &mut Window, cx: &mut App) -> Pane {
+fn open(props: &Value, asked: Option<Url>, focus: Option<gpui::FocusHandle>, tabs: &async_channel::Sender<String>, keys: &async_channel::Sender<Keystroke>, zooms: &async_channel::Sender<i32>, zoom: f64, saved: &async_channel::Sender<Option<PathBuf>>, clipboard: &mut Option<Clipboard>, window: &mut Window, cx: &mut App) -> Pane {
     let home: PathBuf = crate::mods::home();
     let url = match crate::webview::props_url(props, &home) {
         Ok(url) => url,
@@ -273,7 +281,8 @@ fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>,
             route(&to, &window_current, &home, &window_tabs);
             wry::NewWindowResponse::Deny
         });
-    let builder = builder.with_download_started_handler(super::webview_around::place(crate::mods::home()));
+    let refused = Rc::new(Cell::new(false));
+    let builder = builder.with_download_started_handler(super::webview_around::place(crate::mods::home(), refused.clone()));
     match WebView::build(builder, window, cx) {
         Ok(view) => {
             super::gtk_pump::start(cx);
@@ -285,8 +294,8 @@ fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>,
             let failed = watch_failure(&view);
             let (inner, again) = (web_page(&view), failed.clone());
             super::webview_around::listen(&inner, zooms, move || again.set(false), in_frame);
-            super::webview_around::report_downloads(&inner, saved);
-            let focus = super::webview_focus::Focus::new(page(&view), cx.focus_handle());
+            super::webview_around::report_downloads(&inner, saved, refused);
+            let focus = super::webview_focus::Focus::new(page(&view), focus.unwrap_or_else(|| cx.focus_handle()));
             Pane::Shown { props: props.clone(), view: cx.new(|_| view), failed, focus }
         }
         Err(error) => {
@@ -307,7 +316,8 @@ impl Webviews {
         for (slot, props) in wanted {
             // New, or its props changed: a new pane in its place (the old view goes with the old entry).
             if self.panes.get(slot).is_none_or(|pane| pane.props() != props) {
-                let pane = open(props, self.asked.remove(slot), &self.tabs.0, &self.keys.0, &self.zooms.0, self.zoom, &self.saved.0, &mut self.clipboard, window, cx);
+                // The page made again in its pane keeps the pane's focus.
+                let pane = open(props, self.asked.remove(slot), self.focus_handle(slot), &self.tabs.0, &self.keys.0, &self.zooms.0, self.zoom, &self.saved.0, &mut self.clipboard, window, cx);
                 self.panes.insert(slot.clone(), pane);
                 self.cut.remove(slot);
             }
@@ -355,11 +365,23 @@ impl Webviews {
 
     /// Gives the keys to the page whose pane has the app's focus, and takes them back from the others.
     pub fn follow_focus(&self, window: &Window) {
+        use super::webview_focus::{focused, menu_open};
+        if self.panes.is_empty() || menu_open() {
+            return;
+        }
         let active = window.is_window_active();
-        for (slot, pane) in &self.panes {
-            if let Pane::Shown { focus, .. } = pane {
-                focus.hold(active && !self.covered && self.shown.contains(slot) && focus.handle.is_focused(window), active);
-            }
+        let pages = self.panes.iter().filter_map(|(slot, pane)| match pane {
+            Pane::Shown { focus, .. } => Some((focus, active && !self.covered && self.shown.contains(slot) && focus.handle.is_focused(window))),
+            Pane::Refused { .. } => None,
+        });
+        // Taken back first: a page only takes the focus from the app's own window.
+        let (on, off): (Vec<_>, Vec<_>) = pages.partition(|(_, on)| *on);
+        let now = (active && !self.shown.is_empty()).then(focused).flatten();
+        for (focus, _) in off {
+            focus.hold(false, active, now);
+        }
+        for (focus, _) in on {
+            focus.hold(true, active, now);
         }
     }
 
