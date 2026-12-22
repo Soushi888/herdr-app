@@ -23,7 +23,7 @@ use crate::webview::{Link, Pressed, app_key, classify};
 
 enum Pane {
     /// `failed`: the page did not load (its server was down), so showing it again loads it again.
-    Shown { props: Value, view: Entity<WebView>, failed: Rc<Cell<bool>> },
+    Shown { props: Value, view: Entity<WebView>, failed: Rc<Cell<bool>>, focus: Rc<super::webview_focus::Focus> },
     Refused { props: Value, why: String },
 }
 
@@ -185,6 +185,12 @@ fn shape(view: &WebView, [width, height, x, y, w, h]: [i32; 6]) -> anyhow::Resul
     Ok(())
 }
 
+fn page(view: &WebView) -> gtk::Widget {
+    use gtk::glib::Cast as _;
+    use wry::WebViewExtUnix;
+    view.raw().webview().upcast()
+}
+
 /// True once the page could not be loaded. A navigation this pane refused, or one cancelled by the
 /// next, ends as a failed load too and is not one.
 fn watch_failure(view: &WebView) -> Rc<Cell<bool>> {
@@ -239,7 +245,8 @@ fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>,
             let _ = view.set_zoom(zoom);
             let _ = view.set_theme(theme());
             let failed = watch_failure(&view);
-            Pane::Shown { props: props.clone(), view: cx.new(|_| view), failed }
+            let focus = super::webview_focus::Focus::watch(page(&view));
+            Pane::Shown { props: props.clone(), view: cx.new(|_| view), failed, focus }
         }
         Err(error) => {
             tracing::warn!("webview: cannot start: {error}");
@@ -296,10 +303,25 @@ impl Webviews {
     fn apply(&self, cx: &mut App) {
         for (slot, pane) in &self.panes {
             let want = !self.covered && self.shown.contains(slot);
-            if let Pane::Shown { view, .. } = pane
+            if let Pane::Shown { view, focus, .. } = pane
                 && view.read(cx).visible() != want
             {
+                if !want {
+                    focus.hidden();
+                }
                 let _ = view.read(cx).set_visible(want);
+            }
+        }
+    }
+
+    /// Tells each page whether it has the keyboard now.
+    pub fn refresh_focus(&self) {
+        for (slot, pane) in &self.panes {
+            if let Pane::Shown { focus, .. } = pane
+                && !self.covered
+                && self.shown.contains(slot)
+            {
+                focus.refresh();
             }
         }
     }

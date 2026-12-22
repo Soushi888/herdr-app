@@ -17,6 +17,8 @@ mod gtk_pump;
 mod webview_files;
 #[cfg(all(target_os = "linux", feature = "webview"))]
 mod webview_pane;
+#[cfg(all(target_os = "linux", feature = "webview"))]
+mod webview_focus;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
@@ -5004,6 +5006,8 @@ impl AppWindow {
         // With file events the disk is only checked now and then, in case one
         // was missed.
         self.polls += 1;
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        self.webviews.refresh_focus();
         if self.polls.is_multiple_of(25) {
             self.observe();
         }

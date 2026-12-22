@@ -67,7 +67,8 @@ wry = { package = "lb-wry", version = "0.53.3", optional = true }
 webkit2gtk = { version = "=2.0.1", features = ["v2_40"], optional = true }
 # The GTK wry uses, for the keys a page receives while it holds the keyboard.
 gtk = { version = "0.18.2", optional = true }
-# Notifications are drawn under a page, which is a window: its shape leaves them room.
+# Where X sends the keys, to tell a page when it has the keyboard; and the shape of a page's window, which leaves the
+# notifications drawn under it their room.
 gdkx11 = { version = "0.18.2", optional = true }
 x11rb = { version = "0.13.2", features = ["shape"], optional = true }
 
