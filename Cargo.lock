@@ -4291,6 +4291,7 @@ dependencies = [
  "gpui-pre-wgpu",
  "gpui-pre-windows",
  "gpui-webview",
+ "gtk",
  "herdr-shell",
  "image",
  "lb-wry",

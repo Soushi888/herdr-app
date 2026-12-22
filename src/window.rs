@@ -826,6 +826,16 @@ impl AppWindow {
         }));
         #[cfg(all(target_os = "linux", feature = "webview"))]
         {
+            // The app's keys pressed while a page holds the keyboard. Not through `this`: the
+            // binding's own handler updates the window's entity.
+            let keys = w.webviews.key_presses();
+            w._tasks.push(cx.spawn_in(window, async move |_, cx| {
+                while let Ok(key) = keys.recv().await {
+                    if cx.update(|window, cx| window.dispatch_keystroke(key, cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
             // A link in a webview pane to another local page: a new tab, as `webview.open` makes it.
             let tabs = w.webviews.tab_requests();
             w._tasks.push(cx.spawn_in(window, async move |this, cx| {

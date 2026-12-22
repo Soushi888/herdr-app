@@ -11,12 +11,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{App, AppContext as _, Context, Entity, Window};
+use gpui::{App, AppContext as _, Context, Entity, Keystroke, Window};
 use gpui_webview::WebView;
 use serde_json::Value;
 use url::Url;
 
-use crate::webview::{Link, classify};
+use crate::webview::{Link, Pressed, app_key, classify};
 
 enum Pane {
     Shown { props: Value, view: Entity<WebView> },
@@ -45,11 +45,13 @@ pub struct Webviews {
     /// Local pages the panes' links ask to open in a new tab. The webview callbacks run outside
     /// the window, so they queue the address here and the window opens the tab.
     tabs: (async_channel::Sender<String>, async_channel::Receiver<String>),
+    /// The app's own keys, pressed while a page holds the keyboard.
+    keys: (async_channel::Sender<Keystroke>, async_channel::Receiver<Keystroke>),
 }
 
 impl Default for Webviews {
     fn default() -> Self {
-        Self { panes: HashMap::new(), shown: HashSet::new(), covered: false, tabs: async_channel::unbounded() }
+        Self { panes: HashMap::new(), shown: HashSet::new(), covered: false, tabs: async_channel::unbounded(), keys: async_channel::unbounded() }
     }
 }
 
@@ -108,7 +110,33 @@ fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_ch
     });
 }
 
-fn open(props: &Value, tabs: &async_channel::Sender<String>, window: &mut Window, cx: &mut App) -> Pane {
+/// Hands the app the keys bound everywhere, which the page's window would otherwise keep
+/// (`crate::webview::app_key`). The list is read at the press, so a change of keys.json counts at once.
+fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>) {
+    use gtk::gdk::ModifierType;
+    use gtk::glib::Propagation;
+    use gtk::prelude::WidgetExt as _;
+    use wry::WebViewExtUnix;
+    view.raw().webview().connect_key_press_event(move |_, event| {
+        let (state, key) = (event.state(), event.keyval());
+        let name = key.to_lower().name();
+        let pressed = Pressed {
+            ctrl: state.contains(ModifierType::CONTROL_MASK),
+            alt: state.contains(ModifierType::MOD1_MASK),
+            shift: state.contains(ModifierType::SHIFT_MASK),
+            name: name.as_deref().unwrap_or_default(),
+            typed: key.to_unicode(),
+        };
+        // Plain typing never gets as far as reading the keys.
+        let bound = std::iter::once(()).flat_map(|()| crate::keys::listing()).filter(|(section, ..)| section == "global").map(|(_, keys, _)| keys);
+        match app_key(&pressed, bound) {
+            Some(key) if keys.try_send(key.clone()).is_ok() => Propagation::Stop,
+            _ => Propagation::Proceed,
+        }
+    });
+}
+
+fn open(props: &Value, tabs: &async_channel::Sender<String>, keys: &async_channel::Sender<Keystroke>, window: &mut Window, cx: &mut App) -> Pane {
     let home: PathBuf = crate::mods::home();
     let url = match crate::webview::props_url(props, &home) {
         Ok(url) => url,
@@ -126,6 +154,7 @@ fn open(props: &Value, tabs: &async_channel::Sender<String>, window: &mut Window
     match WebView::build(builder, window, cx) {
         Ok(view) => {
             guard_navigations(&view, nav_current, nav_home, nav_tabs);
+            forward_keys(&view, keys.clone());
             let _ = view.set_theme(theme());
             Pane::Shown { props: props.clone(), view: cx.new(|_| view) }
         }
@@ -145,7 +174,7 @@ impl Webviews {
         for (slot, props) in wanted {
             // New, or its props changed: a new pane in its place (the old view goes with the old entry).
             if self.panes.get(slot).is_none_or(|pane| pane.props() != props) {
-                let pane = open(props, &self.tabs.0, window, cx);
+                let pane = open(props, &self.tabs.0, &self.keys.0, window, cx);
                 self.panes.insert(slot.clone(), pane);
             }
         }
@@ -175,6 +204,11 @@ impl Webviews {
     /// The local pages the panes' links ask to open, one address per click.
     pub fn tab_requests(&self) -> async_channel::Receiver<String> {
         self.tabs.1.clone()
+    }
+
+    /// The app's keys pressed in a page, one per press.
+    pub fn key_presses(&self) -> async_channel::Receiver<Keystroke> {
+        self.keys.1.clone()
     }
 
     pub fn owns(&self, slot: &str) -> bool {

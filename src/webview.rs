@@ -124,6 +124,40 @@ pub fn page_name(url: &Url) -> String {
     }
 }
 
+/// A key press as the page's window received it.
+pub struct Pressed<'a> {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// The key's X name (`k`, `Page_Down`, `F2`), as if Caps Lock and Shift were up for a letter.
+    pub name: &'a str,
+    /// The character it types, when it types one.
+    pub typed: Option<char>,
+}
+
+/// The app key a press in a page stands for, among the keys bound everywhere (`global` in
+/// keys.json), or None when the key is the page's. A page is a window of its own, so while it holds
+/// the keyboard the app never sees a key: without this, no shortcut works after a click in a page.
+/// Plain typing is always the page's.
+pub fn app_key(pressed: &Pressed<'_>, bound: impl IntoIterator<Item = String>) -> Option<gpui::Keystroke> {
+    let function = pressed.name.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok());
+    if !pressed.ctrl && !pressed.alt && !function {
+        return None;
+    }
+    let named = match pressed.name {
+        "ISO_Left_Tab" => "tab".to_owned(),
+        name => name.replace('_', "").to_lowercase(),
+    };
+    let typed = pressed.typed.filter(|c| !c.is_control()).map(|c| c.to_lowercase().to_string());
+    bound.into_iter().filter_map(|keys| gpui::Keystroke::parse_with_os(&keys, gpui::OperatingSystem::Linux).ok()).find(|k| {
+        let m = &k.modifiers;
+        let same = m.control == pressed.ctrl && m.alt == pressed.alt && !m.platform;
+        // A symbol typed with Shift (`ctrl-?`, `ctrl-+`) is bound with or without naming Shift.
+        let symbol = typed.as_deref() == Some(k.key.as_str()) && (m.shift == pressed.shift || (!m.shift && !k.key.chars().all(char::is_alphanumeric)));
+        same && (symbol || (typed.is_none() && k.key == named && m.shift == pressed.shift))
+    })
+}
+
 /// Whether a webview pane with these props shows the page at `url`, whatever the anchor.
 pub fn shows(props: &Value, url: &Url) -> bool {
     let shown = props.get("url").and_then(Value::as_str).and_then(|u| Url::parse(u).ok());
@@ -151,6 +185,26 @@ mod tests {
 
     fn ok(raw: &str) -> bool {
         check(raw, &home()).is_ok()
+    }
+
+    #[test]
+    fn a_page_gives_the_app_its_own_keys_and_keeps_the_rest() {
+        let bound = || ["ctrl-shift-k", "ctrl-tab", "ctrl-shift-tab", "alt-left", "ctrl-pagedown", "ctrl-?", "ctrl-=", "alt-1", "f2"].map(str::to_owned);
+        let key = |mods: &str, name: &str, typed: Option<char>| {
+            let p = Pressed { ctrl: mods.contains('c'), alt: mods.contains('a'), shift: mods.contains('s'), name, typed };
+            app_key(&p, bound()).map(|k| k.unparse())
+        };
+        assert_eq!(key("cs", "k", Some('K')).as_deref(), Some("ctrl-shift-k"));
+        assert_eq!(key("c", "Tab", Some('\t')).as_deref(), Some("ctrl-tab"));
+        assert_eq!(key("cs", "ISO_Left_Tab", None).as_deref(), Some("ctrl-shift-tab"));
+        assert_eq!(key("a", "Left", None).as_deref(), Some("alt-left"));
+        assert_eq!(key("c", "Page_Down", None).as_deref(), Some("ctrl-pagedown"));
+        assert_eq!(key("cs", "question", Some('?')).as_deref(), Some("ctrl-?"));
+        assert_eq!(key("", "F2", None).as_deref(), Some("f2"));
+        // The page's: its drawer, its send, copy, typing.
+        for (mods, name, typed) in [("c", "k", Some('k')), ("c", "Return", Some('\r')), ("cs", "Return", Some('\r')), ("c", "c", Some('c')), ("", "k", Some('k')), ("s", "question", Some('?')), ("", "Tab", Some('\t'))] {
+            assert_eq!(key(mods, name, typed), None, "{mods} {name}");
+        }
     }
 
     #[test]
