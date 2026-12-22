@@ -166,9 +166,16 @@ fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_ch
 fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>, clipboard: Clipboard) {
     use gtk::gdk::ModifierType;
     use gtk::glib::Propagation;
+    use gtk::glib::object::ObjectExt as _;
+    use gtk::glib::value::ToValue as _;
     use gtk::prelude::WidgetExt as _;
     use wry::WebViewExtUnix;
+    // Whether the key being given is new to the page, rather than one WebKit hands back.
+    let fresh = Rc::new(Cell::new(false));
+    let (unread, last) = (fresh.clone(), Cell::new((0, 0)));
     view.raw().webview().connect_key_press_event(move |page, event| {
+        let this = (event.time(), event.hardware_keycode());
+        fresh.set(last.replace(this) != this);
         let (state, key) = (event.state(), event.keyval());
         let name = key.to_lower().name();
         let pressed = Pressed {
@@ -191,6 +198,12 @@ fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>, clipboar
             Some(key) if keys.try_send(key.clone()).is_ok() => Propagation::Stop,
             _ => Propagation::Proceed,
         }
+    });
+    // WebKit hands each key a page left alone back to its own widget, and lets that one through unread. When the page was
+    // hidden by then (the key opened the palette), it is the next letter typed that goes unread: it is given again.
+    view.raw().webview().connect_local("key-press-event", true, move |values| {
+        let (page, event) = (values.first()?.get::<webkit2gtk::WebView>().ok()?, values.get(1)?.get::<gtk::gdk::Event>().ok()?);
+        Some((unread.replace(false) && page.event(&event)).to_value())
     });
 }
 
