@@ -14,6 +14,8 @@ mod titlebar;
 #[cfg(all(target_os = "linux", feature = "webview"))]
 mod gtk_pump;
 #[cfg(all(target_os = "linux", feature = "webview"))]
+mod webview_around;
+#[cfg(all(target_os = "linux", feature = "webview"))]
 mod webview_files;
 #[cfg(all(target_os = "linux", feature = "webview"))]
 mod webview_pane;
@@ -2209,6 +2211,10 @@ impl AppWindow {
     }
 
     fn pane_focus(&self, pane: &str, cx: &App) -> Option<FocusHandle> {
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        if let Some(page) = self.webviews.focus_handle(pane) {
+            return Some(page);
+        }
         self.pane_term(pane).map(|t| t.view.read(cx).focus_target(cx))
     }
 
@@ -5007,7 +5013,7 @@ impl AppWindow {
         // was missed.
         self.polls += 1;
         #[cfg(all(target_os = "linux", feature = "webview"))]
-        self.webviews.refresh_focus();
+        self.webviews.follow_focus(window);
         if self.polls.is_multiple_of(25) {
             self.observe();
         }
@@ -5618,7 +5624,12 @@ impl AppWindow {
     #[cfg(all(target_os = "linux", feature = "webview"))]
     fn render_webview(&self, slot: &str, cx: &mut Context<Self>) -> AnyElement {
         let id = slot.to_owned();
-        let el = div().size_full().capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+        let handle = self.webviews.focus_handle(slot);
+        let el = div().size_full().when_some(handle.clone(), |el, handle| el.track_focus(&handle)).capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+            if let Some(handle) = &handle {
+                handle.focus(window, cx);
+                this.webviews.follow_focus(window);
+            }
             if this.focused_pane.as_deref() != Some(id.as_str()) && this.model.tab_of(&id).is_some() {
                 this.model.focus_pane(&id);
                 this.focused_pane = Some(id.clone());
@@ -6666,6 +6677,8 @@ impl Render for AppWindow {
         crate::bench::frame_start();
         crate::terminal::next_frame();
         window.set_rem_size(px(settings::ui_font_size()));
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        self.webviews.follow_focus(window);
         // A terminal the person clicked into becomes the focused pane.
         let clicked = self
             .terms

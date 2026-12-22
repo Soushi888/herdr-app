@@ -176,29 +176,162 @@ pub fn zoom_key(pressed: &Pressed<'_>) -> bool {
     pressed.ctrl && !pressed.alt && matches!(pressed.typed, Some('+' | '=' | '-' | '0'))
 }
 
-/// Runs in every page: what a browser does around it. A page that handles the wheel or the key itself keeps it.
-pub const AROUND: &str = r#"(() => {
-  if (window !== top) return;
-  const zoom = (event, step) => { event.preventDefault(); window.ipc.postMessage('zoom ' + step); };
+/// Runs in every frame of a page, in our own world: what a browser does around it. A page that handles the wheel or the key
+/// itself keeps it. `herdrFind` is what the app calls back, in the main frame.
+pub const AROUND: &str = r##"(() => {
+  const say = words => window.webkit.messageHandlers.herdr.postMessage(words);
   let turned = 0;
   addEventListener('wheel', event => {
     if (!event.ctrlKey || event.defaultPrevented || !event.deltaY) return;
     event.preventDefault();
     turned = Math.sign(turned) === Math.sign(event.deltaY) ? turned + event.deltaY : event.deltaY;
-    if (Math.abs(turned) >= 50) { zoom(event, turned < 0 ? 1 : -1); turned = 0; }
+    if (Math.abs(turned) >= 40) { say('zoom ' + (turned < 0 ? 1 : -1)); turned = 0; }
   }, { passive: false });
   addEventListener('keydown', event => {
     if (event.defaultPrevented || event.altKey || event.metaKey) return;
-    if (event.key === 'F5' || (event.ctrlKey && event.key.toLowerCase() === 'r')) { event.preventDefault(); location.reload(); }
-    else if (event.ctrlKey && (event.key === '+' || event.key === '=')) zoom(event, 1);
-    else if (event.ctrlKey && event.key === '-') zoom(event, -1);
-    else if (event.ctrlKey && event.key === '0') zoom(event, 0);
+    const key = event.key.toLowerCase();
+    const words = key === 'f5' ? 'reload' : !event.ctrlKey ? ''
+      : key === 'r' ? 'reload' : key === 'f' && !event.shiftKey ? 'find'
+      : key === '+' || key === '=' ? 'zoom 1' : key === '-' ? 'zoom -1' : key === '0' ? 'zoom 0' : '';
+    if (words) { event.preventDefault(); say(words); }
   });
-})()"#;
+  // WebKit follows a link to a file to save as any link; `blob:` and `data:` ones are saved on the way.
+  addEventListener('click', event => {
+    const link = !event.defaultPrevented && event.composedPath().find(e => e instanceof HTMLAnchorElement && e.hasAttribute('download'));
+    if (link && link.origin === location.origin && link.protocol.startsWith('http')) { event.preventDefault(); say('save ' + link.href); }
+  });
+  if (window !== top) return;
 
-/// The step a page's message asks the zoom to take.
-pub fn zoom_asked(message: &str) -> Option<i32> {
-    message.strip_prefix("zoom ")?.parse().ok().filter(|step| (-1..=1).contains(step))
+  // Find in page. WebKit's own search also finds what is typed in our box, and moves the keyboard out of it.
+  let bar, box, count, before, hits = [], at = 0;
+  const plain = text => Array.from(text, c => c.length > 1 ? c : (c.normalize('NFD')[0].toLowerCase()[0] ?? c)).join('');
+  // The visible text in one string, a line break between blocks so that no match runs from one to the next.
+  const read = () => {
+    const nodes = [], starts = [], blocks = new Map();
+    let text = '', last;
+    const block = e => {
+      if (!blocks.has(e)) blocks.set(e, e.parentElement && getComputedStyle(e).display.startsWith('inline') ? block(e.parentElement) : e);
+      return blocks.get(e);
+    };
+    const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let node; (node = walk.nextNode());) {
+      const parent = node.parentElement;
+      if (!node.data.trim() || !parent.checkVisibility({ visibilityProperty: true })) continue;
+      const own = block(parent);
+      if (last && own !== last) text += '\n';
+      last = own; nodes.push(node); starts.push(text.length); text += node.data;
+    }
+    return { nodes, starts, text: plain(text) };
+  };
+  const place = ({ nodes, starts }, offset, end) => {
+    let low = 0, high = starts.length - 1;
+    while (low < high) { const mid = (low + high + 1) >> 1; if (starts[mid] < offset + (end ? 0 : 1)) low = mid; else high = mid - 1; }
+    return [nodes[low], Math.min(offset - starts[low], nodes[low].data.length)];
+  };
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync('::highlight(herdr-find){background:#ffe08a;color:#111}::highlight(herdr-here){background:#ff9632;color:#111}');
+  const clear = () => { hits = []; CSS.highlights.delete('herdr-find'); CSS.highlights.delete('herdr-here'); };
+  const show = () => {
+    count.textContent = !box.value ? '' : hits.length ? `${at + 1}/${hits.length}${hits.length === 999 ? '+' : ''}` : '0';
+    if (!hits.length) return;
+    CSS.highlights.set('herdr-find', new Highlight(...hits));
+    const here = new Highlight(hits[at]);
+    here.priority = 1;
+    CSS.highlights.set('herdr-here', here);
+    hits[at].startContainer.parentElement?.scrollIntoView({ block: 'center', inline: 'nearest' });
+  };
+  const find = () => {
+    clear();
+    const words = plain(box.value), page = words && read();
+    for (let i = words ? page.text.indexOf(words) : -1; i >= 0 && hits.length < 999; i = page.text.indexOf(words, i + words.length)) {
+      const range = document.createRange();
+      range.setStart(...place(page, i, false)); range.setEnd(...place(page, i + words.length, true));
+      hits.push(range);
+    }
+    // From what is on screen, not from the top.
+    at = Math.max(0, hits.findIndex(hit => hit.getBoundingClientRect().bottom > 0));
+    show();
+  };
+  const step = by => { if (hits.length) { at = (at + by + hits.length) % hits.length; show(); } };
+  const close = () => {
+    clear(); bar.remove();
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== sheet);
+    before?.focus?.({ preventScroll: true });
+  };
+  const act = event => {
+    if (event.key === 'Escape') close();
+    else if (event.key === 'Enter') step(event.shiftKey ? -1 : 1);
+    else if (event.ctrlKey && event.key.toLowerCase() === 'f') box.select();
+    else return;
+    event.preventDefault();
+  };
+  // First on the window, so the page's own shortcuts never hear what is typed in the box.
+  for (const type of ['keydown', 'keyup', 'keypress', 'paste']) addEventListener(type, event => {
+    if (!bar || event.target !== bar) return;
+    event.stopImmediatePropagation();
+    if (type === 'keydown') act(event);
+  }, true);
+  const make = () => {
+    const french = navigator.language.startsWith('fr');
+    bar = document.createElement('div');
+    bar.style.cssText = 'all:initial;position:fixed;top:12px;right:20px;z-index:2147483647';
+    const root = bar.attachShadow({ mode: 'closed' });
+    const look = new CSSStyleSheet();
+    look.replaceSync(`div{display:flex;gap:4px;align-items:center;padding:6px;border:1px solid #8886;border-radius:10px;background:#1d1f27;color:#eee;font:14px system-ui;box-shadow:0 6px 24px #0006}
+      input{width:220px;padding:5px 8px;border:1px solid #8886;border-radius:6px;background:#0f1015;color:inherit;font:inherit}
+      input:focus-visible,button:focus-visible{outline:2px solid #e2b83f;outline-offset:1px}
+      output{min-width:3.5em;text-align:center;color:#b9bcc8}
+      button{padding:4px 9px;border:0;border-radius:6px;background:none;color:inherit;font:inherit;cursor:pointer} button:hover{background:#fff2}`);
+    root.adoptedStyleSheets = [look];
+    const row = document.createElement('div');
+    box = document.createElement('input');
+    box.setAttribute('aria-label', french ? 'Chercher dans la page' : 'Find in page');
+    box.placeholder = french ? 'Chercher' : 'Find';
+    let soon;
+    box.oninput = event => { event.stopPropagation(); clearTimeout(soon); soon = setTimeout(find, 80); };
+    count = document.createElement('output');
+    const button = (label, name, run) => {
+      const b = document.createElement('button');
+      b.textContent = label; b.setAttribute('aria-label', name); b.onclick = run;
+      return b;
+    };
+    row.append(box, count, button('↑', french ? 'Précédent' : 'Previous', () => step(-1)), button('↓', french ? 'Suivant' : 'Next', () => step(1)), button('×', french ? 'Fermer' : 'Close', close));
+    root.append(row);
+  };
+  globalThis.herdrFind = () => {
+    if (!bar) make();
+    if (!bar.isConnected) {
+      before = document.activeElement;
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+      document.documentElement.append(bar);
+    }
+    box.focus(); box.select();
+    if (box.value) find();
+  };
+})()"##;
+
+/// What a page's message asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Asked<'a> {
+    /// A step of zoom, or the page's own size for 0.
+    Zoom(i32),
+    /// The find box, from whichever frame.
+    Find,
+    Reload,
+    /// The file at this address.
+    Save(&'a str),
+}
+
+pub fn asked(message: &str) -> Option<Asked<'_>> {
+    match message {
+        "find" => Some(Asked::Find),
+        "reload" => Some(Asked::Reload),
+        _ => match message.split_once(' ')? {
+            ("save", url) => Some(Asked::Save(url)),
+            ("zoom", step) => step.parse().ok().filter(|step| (-1..=1).contains(step)).map(Asked::Zoom),
+            _ => None,
+        },
+    }
 }
 
 /// Whether a webview pane with these props shows the page at `url`, whatever the anchor.
@@ -229,7 +362,8 @@ mod tests {
     #[test]
     fn a_page_zooms_by_a_browser_s_steps() {
         assert_eq!([zoomed(1.0, 1), zoomed(1.1, -1), zoomed(1.75, 0), zoomed(3.0, 1), zoomed(0.5, -1)], [1.1, 1.0, 1.0, 3.0, 0.5]);
-        assert_eq!(["zoom 1", "zoom -1", "zoom 7", "hello"].map(zoom_asked), [Some(1), Some(-1), None, None]);
+        assert_eq!(["zoom 1", "zoom -1", "zoom 7", "hello"].map(asked), [Some(Asked::Zoom(1)), Some(Asked::Zoom(-1)), None, None]);
+        assert_eq!(["find", "reload", "save http://127.0.0.1/a b"].map(asked), [Some(Asked::Find), Some(Asked::Reload), Some(Asked::Save("http://127.0.0.1/a b"))]);
         let press = |ctrl, alt, typed| Pressed { ctrl, alt, shift: false, name: "", typed: Some(typed) };
         assert!(zoom_key(&press(true, false, '+')) && !zoom_key(&press(true, true, '+')) && !zoom_key(&press(false, false, '0')) && !zoom_key(&press(true, false, 'k')));
     }

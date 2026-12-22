@@ -23,7 +23,7 @@ use crate::webview::{Link, Pressed, app_key, classify};
 
 enum Pane {
     /// `failed`: the page did not load (its server was down), so showing it again loads it again.
-    Shown { props: Value, view: Entity<WebView>, failed: Rc<Cell<bool>>, focus: Rc<super::webview_focus::Focus> },
+    Shown { props: Value, view: Entity<WebView>, failed: Rc<Cell<bool>>, focus: super::webview_focus::Focus },
     Refused { props: Value, why: String },
 }
 
@@ -103,9 +103,18 @@ fn route(to: &str, current: &Url, home: &Path, tabs: &async_channel::Sender<Stri
 /// navigations go where `route` sends them. Each decision is logged with its frame and gesture.
 fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_channel::Sender<String>) {
     use webkit2gtk::glib::Cast;
-    use webkit2gtk::{NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType, URIRequestExt, WebViewExt};
+    use webkit2gtk::{NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecisionExt, URIRequestExt, WebViewExt};
     use wry::WebViewExtUnix;
     view.raw().webview().connect_decide_policy(move |_, decision, kind| {
+        if kind == PolicyDecisionType::Response {
+            // An answer no page can show, an archive or a spreadsheet, is a file to save.
+            let answer = decision.downcast_ref::<webkit2gtk::ResponsePolicyDecision>();
+            let file = answer.is_some_and(|a| a.is_main_frame_main_resource() && !a.is_mime_type_supported());
+            if file {
+                decision.download();
+            }
+            return file;
+        }
         if kind != PolicyDecisionType::NavigationAction {
             return false;
         }
@@ -114,7 +123,8 @@ fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_ch
         let Some(to) = action.request().and_then(|r| r.uri()) else { return false };
         let frame = action.frame_name();
         tracing::info!("webview: navigation to {to} frame={frame:?} gesture={}", action.is_user_gesture());
-        if frame.is_some() {
+        // A reload is of the page itself, wherever its own script took its address since.
+        if frame.is_some() || action.navigation_type() == webkit2gtk::NavigationType::Reload {
             decision.use_();
         } else if matches!(Url::parse(&to).as_ref().map(Url::scheme), Ok("blob" | "data")) {
             // A page saves what it drew (a figure, an export) through such an address, and shows nothing by one.
@@ -161,34 +171,37 @@ fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>, clipboar
     });
 }
 
+/// A page with nothing cut out.
+const WHOLE: [i32; 6] = [0; 6];
+
 /// Leaves out of a page's window the hole `[width, height, x, y, width, height]` asks for, or nothing for an empty one.
 /// Asked of X itself: GDK does nothing for a window it did not make.
 fn shape(view: &WebView, [width, height, x, y, w, h]: [i32; 6]) -> anyhow::Result<()> {
-    use gtk::glib::Cast as _;
-    use gtk::prelude::WidgetExt as _;
-    use wry::WebViewExtUnix;
     use x11rb::connection::Connection as _;
     use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
     use x11rb::protocol::xproto::{ClipOrdering, Rectangle};
-    let window = view.raw().webview().toplevel().and_then(|top| top.window()).and_then(|w| w.downcast::<gdkx11::X11Window>().ok());
-    let Some(window) = window else { anyhow::bail!("the page has no X window") };
-    let window = u32::try_from(window.xid())?;
+    let Some(window) = super::webview_focus::container(&page(view)) else { anyhow::bail!("the page has no X window") };
     let area = |x: i32, y: i32, w: i32, h: i32| anyhow::Ok(Rectangle { x: x.try_into()?, y: y.try_into()?, width: w.try_into()?, height: h.try_into()? });
-    let (x11, _) = x11rb::connect(None)?;
-    if w == 0 {
-        x11.shape_mask(SO::SET, SK::BOUNDING, window, 0, 0, x11rb::NONE)?.check()?;
-    } else {
-        x11.shape_rectangles(SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, window, 0, 0, &[area(0, 0, width, height)?])?.check()?;
-        x11.shape_rectangles(SO::SUBTRACT, SK::BOUNDING, ClipOrdering::UNSORTED, window, 0, 0, &[area(x, y, w, h)?])?.check()?;
-    }
-    x11.flush()?;
-    Ok(())
+    super::webview_focus::with_x(|x11| {
+        if w == 0 {
+            x11.shape_mask(SO::SET, SK::BOUNDING, window, 0, 0, x11rb::NONE)?.check()?;
+        } else {
+            x11.shape_rectangles(SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, window, 0, 0, &[area(0, 0, width, height)?])?.check()?;
+            x11.shape_rectangles(SO::SUBTRACT, SK::BOUNDING, ClipOrdering::UNSORTED, window, 0, 0, &[area(x, y, w, h)?])?.check()?;
+        }
+        x11.flush()?;
+        Ok(())
+    })
+}
+
+fn web_page(view: &WebView) -> webkit2gtk::WebView {
+    use wry::WebViewExtUnix;
+    view.raw().webview()
 }
 
 fn page(view: &WebView) -> gtk::Widget {
     use gtk::glib::Cast as _;
-    use wry::WebViewExtUnix;
-    view.raw().webview().upcast()
+    web_page(view).upcast()
 }
 
 /// True once the page could not be loaded. A navigation this pane refused, or one cancelled by the
@@ -223,20 +236,8 @@ fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>,
         .with_new_window_req_handler(move |to, _| {
             route(&to, &window_current, &home, &window_tabs);
             wry::NewWindowResponse::Deny
-        })
-        .with_initialization_script(crate::webview::AROUND)
-        .with_ipc_handler(move |message| {
-            if let Some(step) = crate::webview::zoom_asked(message.body()) {
-                let _ = zooms.try_send(step);
-            }
-        })
-        .with_download_started_handler(|_, path| {
-            *path = webview_files::download_to(path, &crate::mods::home());
-            true
-        })
-        .with_download_completed_handler(move |_, path, ok| {
-            let _ = saved.try_send(path.filter(|_| ok));
         });
+    let builder = builder.with_download_started_handler(super::webview_around::place(crate::mods::home()));
     match WebView::build(builder, window, cx) {
         Ok(view) => {
             super::gtk_pump::start(cx);
@@ -245,7 +246,10 @@ fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>,
             let _ = view.set_zoom(zoom);
             let _ = view.set_theme(theme());
             let failed = watch_failure(&view);
-            let focus = super::webview_focus::Focus::watch(page(&view));
+            let (inner, again) = (web_page(&view), failed.clone());
+            super::webview_around::listen(&inner, zooms, move || again.set(false));
+            super::webview_around::report_downloads(&inner, saved);
+            let focus = super::webview_focus::Focus::new(page(&view), cx.focus_handle());
             Pane::Shown { props: props.clone(), view: cx.new(|_| view), failed, focus }
         }
         Err(error) => {
@@ -268,6 +272,7 @@ impl Webviews {
             if self.panes.get(slot).is_none_or(|pane| pane.props() != props) {
                 let pane = open(props, self.asked.remove(slot), &self.tabs.0, &self.keys.0, &self.zooms.0, self.zoom, &self.saved.0, &mut self.clipboard, window, cx);
                 self.panes.insert(slot.clone(), pane);
+                self.cut.remove(slot);
             }
         }
         self.apply(cx);
@@ -303,26 +308,29 @@ impl Webviews {
     fn apply(&self, cx: &mut App) {
         for (slot, pane) in &self.panes {
             let want = !self.covered && self.shown.contains(slot);
-            if let Pane::Shown { view, focus, .. } = pane
+            if let Pane::Shown { view, .. } = pane
                 && view.read(cx).visible() != want
             {
-                if !want {
-                    focus.hidden();
-                }
                 let _ = view.read(cx).set_visible(want);
             }
         }
     }
 
-    /// Tells each page whether it has the keyboard now.
-    pub fn refresh_focus(&self) {
+    /// Gives the keys to the page whose pane has the app's focus, and takes them back from the others.
+    pub fn follow_focus(&self, window: &Window) {
+        let active = window.is_window_active();
         for (slot, pane) in &self.panes {
-            if let Pane::Shown { focus, .. } = pane
-                && !self.covered
-                && self.shown.contains(slot)
-            {
-                focus.refresh();
+            if let Pane::Shown { focus, .. } = pane {
+                focus.hold(active && !self.covered && self.shown.contains(slot) && focus.handle.is_focused(window), active);
             }
+        }
+    }
+
+    /// The focus of `slot`'s page in the app.
+    pub fn focus_handle(&self, slot: &str) -> Option<gpui::FocusHandle> {
+        match self.panes.get(slot) {
+            Some(Pane::Shown { focus, .. }) => Some(focus.handle.clone()),
+            _ => None,
         }
     }
 
@@ -368,12 +376,14 @@ impl Webviews {
             let (area, px) = (view.bounds(), |v: gpui::Pixels| (f32::from(v) * scale).round() as i32);
             let over = area.intersect(&hole);
             let hole = if over.is_empty() { [0; 4] } else { [px(over.origin.x - area.origin.x), px(over.origin.y - area.origin.y), px(over.size.width), px(over.size.height)] };
-            let now = [px(area.size.width), px(area.size.height), hole[0], hole[1], hole[2], hole[3]];
-            if self.cut.insert(slot.clone(), now) == Some(now) {
+            // A whole page is the same whatever its size.
+            let now = if hole[2] <= 0 || hole[3] <= 0 { WHOLE } else { [px(area.size.width), px(area.size.height), hole[0], hole[1], hole[2], hole[3]] };
+            if self.cut.get(slot).copied().unwrap_or(WHOLE) == now {
                 continue;
             }
-            if let Err(error) = shape(view, now) {
-                tracing::warn!("webview: the page still covers the notifications: {error}");
+            match shape(view, now) {
+                Ok(()) => drop(self.cut.insert(slot.clone(), now)),
+                Err(error) => tracing::warn!("webview: the page still covers the notifications: {error}"),
             }
         }
     }

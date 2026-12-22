@@ -894,7 +894,9 @@ The main ones:
   `localhost`, `[::1]`, or a `file:` URL under the person's home. Any other address is refused
   with an error, and so is a link from the page to one. A mod can ask for the same pane with
   `tab.new` or `pane.split` and `mod: "webview"`, `props: { url }`. No address bar, history or
-  sign-in yet; a page's popups and dialogs in Herdr are drawn under the page.
+  sign-in yet. Dialogs and popups hide the page while they are open; notifications show over it.
+  In a page: Ctrl+wheel and Ctrl `+` / `-` / `0` zoom every page, F5 reloads, an image or copied
+  files paste, files drop on it, and a download goes to the downloads folder. No microphone.
   `webview.browser {pane?}` opens the page a pane shows in the system browser too.
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}` (open or raise the movable Settings window and optionally select a section)
   (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).

@@ -84,7 +84,7 @@ fn next_sleep() -> Sleep {
 fn wait(sleep: &mut Sleep) {
     // SAFETY: the pointer and length are those of a live, exclusively borrowed Vec.
     let ready = unsafe { libc::poll(sleep.fds.as_mut_ptr(), sleep.fds.len() as libc::nfds_t, sleep.timeout) };
-    if ready < 0 || sleep.fds.iter().any(|f| f.revents & (libc::POLLNVAL | libc::POLLERR) != 0) {
+    if ready < 0 || sleep.fds.iter().any(|f| f.revents & (libc::POLLNVAL | libc::POLLERR | libc::POLLHUP) != 0) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }

@@ -47,12 +47,18 @@ impl Clipboard {
     pub fn follow() -> Self {
         let this = Self::default();
         let clipboard = gtk::Clipboard::get(&SELECTION_CLIPBOARD);
-        let kind = this.0.clone();
+        let (kind, turn) = (this.0.clone(), Rc::new(Cell::new(0u64)));
         let read = move |clipboard: &gtk::Clipboard| {
-            let kind = kind.clone();
+            let (kind, turn) = (kind.clone(), turn.clone());
+            // Until its owner answers, what was held before says nothing of what is held now.
+            kind.set(Held::Other);
+            turn.set(turn.get() + 1);
+            let mine = turn.get();
             clipboard.request_contents(&Atom::intern("TARGETS"), move |_, selection| {
                 let names: Vec<String> = selection.targets().unwrap_or_default().iter().map(|t| t.name().to_string()).collect();
-                kind.set(held(names.iter().map(String::as_str)));
+                if turn.get() == mine {
+                    kind.set(held(names.iter().map(String::as_str)));
+                }
             });
         };
         read(&clipboard);
@@ -75,10 +81,12 @@ impl Clipboard {
         let (page, image) = (page.downgrade(), self.0.get() == Held::Image);
         gtk::Clipboard::get(&SELECTION_CLIPBOARD).request_contents(&Atom::intern(target), move |_, selection| {
             let (Some(page), data) = (page.upgrade(), selection.data()) else { return };
-            let files = if image {
-                vec![Handed { name: "image.png".into(), bytes: data }]
-            } else {
-                read(&listed(&String::from_utf8_lossy(&data)))
+            let files = match image {
+                // What was copied changed since: the page's own paste takes what is there now.
+                _ if data.is_empty() => return page.execute_editing_command("Paste"),
+                true if data.len() as u64 > MOST => return tracing::warn!("webview: the image copied is too large for the page"),
+                true => vec![Handed { name: "image.png".into(), bytes: data }],
+                false => read(&listed(&String::from_utf8_lossy(&data))),
             };
             give(&page, Gesture::Paste, &files);
         });
@@ -149,8 +157,20 @@ fn script(gesture: &Gesture, files: &[Handed]) -> String {
   const data = new DataTransfer();
   for (const [name, type, b64] of files) data.items.add(new File([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], name, {{ type }}));
   const init = {{ bubbles: true, cancelable: true, composed: true }};
-  if (!at) return void (document.activeElement || document.body).dispatchEvent(new ClipboardEvent('paste', {{ ...init, clipboardData: data }}));
-  const clientX = at[0] * innerWidth, clientY = at[1] * innerHeight, to = document.elementFromPoint(clientX, clientY) || document.body;
+  // Into shadow roots, and frames of the same origin: another origin's cannot be reached.
+  const inner = e => {{ try {{ return e?.shadowRoot || e?.contentDocument }} catch {{ return null }} }};
+  if (!at) {{
+    let to = document.activeElement;
+    for (let root = inner(to); root?.activeElement; root = inner(to)) to = root.activeElement;
+    return void (to || document.body).dispatchEvent(new ClipboardEvent('paste', {{ ...init, clipboardData: data }}));
+  }}
+  let clientX = at[0] * innerWidth, clientY = at[1] * innerHeight, to = document.elementFromPoint(clientX, clientY) || document.body;
+  for (let root = inner(to); root; root = inner(to)) {{
+    if (root === to.contentDocument) {{ const box = to.getBoundingClientRect(); clientX -= box.left; clientY -= box.top; }}
+    const next = root.elementFromPoint(clientX, clientY);
+    if (!next || next === to) break;
+    to = next;
+  }}
   for (const type of ['dragenter', 'dragover', 'drop']) to.dispatchEvent(new DragEvent(type, {{ ...init, clientX, clientY, dataTransfer: data }}));
 }})({files}, {at})"
     )
@@ -181,13 +201,12 @@ fn mime(name: &str) -> &'static str {
     }
 }
 
-/// Where a download goes: the downloads folder, or home on a machine that names none, never the folder the app was started in.
-/// wry already found a free name in the folder it proposes.
-pub fn download_to(proposed: &Path, home: &Path) -> PathBuf {
-    match (gtk::glib::user_special_dir(gtk::glib::UserDirectory::Downloads), proposed.file_name()) {
-        (None, Some(name)) => free(&home.join(name)),
-        _ => proposed.to_path_buf(),
-    }
+/// Where a download proposed at `path` goes: the downloads folder, or home on a machine that names none. Only the last part
+/// of the page's name for it counts, so it cannot leave the folder.
+pub fn download_to(path: &Path, home: &Path) -> PathBuf {
+    let folder = gtk::glib::user_special_dir(gtk::glib::UserDirectory::Downloads).unwrap_or_else(|| home.to_path_buf());
+    let name = path.file_name().unwrap_or("download".as_ref());
+    free(&folder.join(name))
 }
 
 /// A free name beside what is already there: `chart.png`, then `chart (1).png`.
@@ -233,6 +252,14 @@ mod tests {
         let evil = Handed { name: "a\"]]);alert(1).png".into(), bytes: b"x".to_vec() };
         let script = script(&Gesture::Drop(0.5, 0.25), &[evil]);
         assert!(script.ends_with(r#"([["a\"]]);alert(1).png","image/png","eA=="]], [0.5,0.25])"#), "{script}");
+    }
+
+    #[test]
+    fn a_download_cannot_name_another_folder() {
+        let home = std::env::temp_dir();
+        for name in ["../../.config/autostart/x.desktop", "/etc/x.desktop"] {
+            assert_eq!(download_to(Path::new(name), &home).parent(), download_to(Path::new("y"), &home).parent());
+        }
     }
 
     #[test]

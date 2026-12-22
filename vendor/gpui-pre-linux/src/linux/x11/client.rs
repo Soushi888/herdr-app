@@ -953,8 +953,10 @@ impl X11Client {
                         || "Failed to query pointer position",
                         state.xcb_connection.query_pointer(event.window),
                     ) {
+                        // HERDR: in the window's own pixels, as every other pointer event here.
+                        let scale = state.scale_factor;
                         state.xdnd_state.position =
-                            Point::new(px(pos.win_x as f32), px(pos.win_y as f32));
+                            Point::new(px(pos.win_x as f32 / scale), px(pos.win_y as f32 / scale));
                     }
                     if !state.xdnd_state.retrieved {
                         check_reply(
@@ -1069,6 +1071,8 @@ impl X11Client {
                 drop(state);
                 self.enable_ime();
             }
+            // HERDR: the focus went to a window inside ours (a webview page): the app is still the active one.
+            Event::FocusOut(event) if event.detail == xproto::NotifyDetail::INFERIOR => {}
             Event::FocusOut(event) => {
                 let window = self.get_window(event.event)?;
                 window.set_active(false);
