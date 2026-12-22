@@ -146,9 +146,10 @@ pub fn app_key(pressed: &Pressed<'_>, bound: impl IntoIterator<Item = String>) -
     }
     let named = match pressed.name {
         "ISO_Left_Tab" => "tab".to_owned(),
+        "Return" | "KP_Enter" => "enter".to_owned(),
         name => name.replace('_', "").to_lowercase(),
     };
-    let typed = pressed.typed.filter(|c| !c.is_control()).map(|c| c.to_lowercase().to_string());
+    let typed = pressed.typed.filter(|c| !c.is_control() && *c != ' ').map(|c| c.to_lowercase().to_string());
     bound.into_iter().filter_map(|keys| gpui::Keystroke::parse_with_os(&keys, gpui::OperatingSystem::Linux).ok()).find(|k| {
         let m = &k.modifiers;
         let same = m.control == pressed.ctrl && m.alt == pressed.alt && !m.platform;
@@ -162,6 +163,13 @@ pub fn app_key(pressed: &Pressed<'_>, bound: impl IntoIterator<Item = String>) -
 pub fn shows(props: &Value, url: &Url) -> bool {
     let shown = props.get("url").and_then(Value::as_str).and_then(|u| Url::parse(u).ok());
     shown.is_some_and(|shown| without_fragment(&shown) == without_fragment(url))
+}
+
+/// The script that takes a page already open to `url`'s anchor, or None when it has none. The page
+/// is never loaded again for it: what the reader has open or half written stays.
+pub fn anchor_script(url: &Url) -> Option<String> {
+    let hash = serde_json::to_string(&format!("#{}", url.fragment()?)).ok()?;
+    Some(format!("(h => {{ if (location.hash !== h) location.hash = h; else document.getElementById(decodeURIComponent(h.slice(1)))?.scrollIntoView() }})({hash})"))
 }
 
 fn without_fragment(url: &Url) -> Url {
@@ -189,10 +197,10 @@ mod tests {
 
     #[test]
     fn a_page_gives_the_app_its_own_keys_and_keeps_the_rest() {
-        let bound = || ["ctrl-shift-k", "ctrl-tab", "ctrl-shift-tab", "alt-left", "ctrl-pagedown", "ctrl-?", "ctrl-=", "alt-1", "f2"].map(str::to_owned);
+        let bound = || ["ctrl-shift-k", "ctrl-tab", "ctrl-shift-tab", "alt-left", "ctrl-pagedown", "ctrl-?", "ctrl-=", "alt-1", "f2", "ctrl-space", "alt-enter"].map(str::to_owned);
         let key = |mods: &str, name: &str, typed: Option<char>| {
             let p = Pressed { ctrl: mods.contains('c'), alt: mods.contains('a'), shift: mods.contains('s'), name, typed };
-            app_key(&p, bound()).map(|k| k.unparse())
+            app_key(&p, bound()).map(|k| k.unparse(gpui::OperatingSystem::Linux))
         };
         assert_eq!(key("cs", "k", Some('K')).as_deref(), Some("ctrl-shift-k"));
         assert_eq!(key("c", "Tab", Some('\t')).as_deref(), Some("ctrl-tab"));
@@ -201,10 +209,21 @@ mod tests {
         assert_eq!(key("c", "Page_Down", None).as_deref(), Some("ctrl-pagedown"));
         assert_eq!(key("cs", "question", Some('?')).as_deref(), Some("ctrl-?"));
         assert_eq!(key("", "F2", None).as_deref(), Some("f2"));
+        assert_eq!(key("c", "space", Some(' ')).as_deref(), Some("ctrl-space"));
+        assert_eq!(key("a", "Return", Some('\r')).as_deref(), Some("alt-enter"));
         // The page's: its drawer, its send, copy, typing.
         for (mods, name, typed) in [("c", "k", Some('k')), ("c", "Return", Some('\r')), ("cs", "Return", Some('\r')), ("c", "c", Some('c')), ("", "k", Some('k')), ("s", "question", Some('?')), ("", "Tab", Some('\t'))] {
             assert_eq!(key(mods, name, typed), None, "{mods} {name}");
         }
+    }
+
+    #[test]
+    fn an_anchor_is_followed_in_the_open_page_as_plain_text() {
+        let script = |u: &str| anchor_script(&Url::parse(u).unwrap());
+        assert_eq!(script("http://127.0.0.1:1/a.html"), None);
+        assert!(script("http://127.0.0.1:1/a.html#q-K3").unwrap().ends_with("(\"#q-K3\")"));
+        // A quote in an anchor cannot leave the string it is in.
+        assert!(!script("http://127.0.0.1:1/a.html#\");alert(1);(\"").unwrap().contains("#\")"));
     }
 
     #[test]

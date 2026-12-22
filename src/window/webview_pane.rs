@@ -10,6 +10,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui::{App, AppContext as _, Context, Entity, Keystroke, Window};
 use gpui_webview::WebView;
@@ -19,7 +21,8 @@ use url::Url;
 use crate::webview::{Link, Pressed, app_key, classify};
 
 enum Pane {
-    Shown { props: Value, view: Entity<WebView> },
+    /// `failed`: the page did not load (its server was down), so showing it again loads it again.
+    Shown { props: Value, view: Entity<WebView>, failed: Rc<Cell<bool>> },
     Refused { props: Value, why: String },
 }
 
@@ -42,6 +45,8 @@ pub struct Webviews {
     /// The panes on screen, and whether something the app draws lies over them (`cover`).
     shown: HashSet<String>,
     covered: bool,
+    /// The address to load in a pane asked for before its view was made (a tab restored, never shown yet).
+    asked: HashMap<String, Url>,
     /// Local pages the panes' links ask to open in a new tab. The webview callbacks run outside
     /// the window, so they queue the address here and the window opens the tab.
     tabs: (async_channel::Sender<String>, async_channel::Receiver<String>),
@@ -51,7 +56,7 @@ pub struct Webviews {
 
 impl Default for Webviews {
     fn default() -> Self {
-        Self { panes: HashMap::new(), shown: HashSet::new(), covered: false, tabs: async_channel::unbounded(), keys: async_channel::unbounded() }
+        Self { panes: HashMap::new(), shown: HashSet::new(), covered: false, asked: HashMap::new(), tabs: async_channel::unbounded(), keys: async_channel::unbounded() }
     }
 }
 
@@ -136,7 +141,24 @@ fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>) {
     });
 }
 
-fn open(props: &Value, tabs: &async_channel::Sender<String>, keys: &async_channel::Sender<Keystroke>, window: &mut Window, cx: &mut App) -> Pane {
+/// True once the page could not be loaded. A navigation this pane refused, or one cancelled by the
+/// next, ends as a failed load too and is not one.
+fn watch_failure(view: &WebView) -> Rc<Cell<bool>> {
+    use webkit2gtk::{NetworkError, PolicyError, WebViewExt};
+    use wry::WebViewExtUnix;
+    let failed = Rc::new(Cell::new(false));
+    let flag = failed.clone();
+    view.raw().webview().connect_load_failed(move |_, _, uri, error| {
+        if !error.is::<PolicyError>() && !error.matches(NetworkError::Cancelled) {
+            tracing::warn!("webview: {uri} did not load: {error}");
+            flag.set(true);
+        }
+        false
+    });
+    failed
+}
+
+fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>, keys: &async_channel::Sender<Keystroke>, window: &mut Window, cx: &mut App) -> Pane {
     let home: PathBuf = crate::mods::home();
     let url = match crate::webview::props_url(props, &home) {
         Ok(url) => url,
@@ -145,7 +167,7 @@ fn open(props: &Value, tabs: &async_channel::Sender<String>, keys: &async_channe
     let (nav_current, nav_home, nav_tabs) = (url.clone(), home.clone(), tabs.clone());
     let (window_current, window_tabs) = (url.clone(), tabs.clone());
     let builder = wry::WebViewBuilder::new()
-        .with_url(url.as_str())
+        .with_url(asked.as_ref().unwrap_or(&url).as_str())
         // A page never gets a window of its own: the link goes where `route` sends it.
         .with_new_window_req_handler(move |to, _| {
             route(&to, &window_current, &home, &window_tabs);
@@ -156,7 +178,8 @@ fn open(props: &Value, tabs: &async_channel::Sender<String>, keys: &async_channe
             guard_navigations(&view, nav_current, nav_home, nav_tabs);
             forward_keys(&view, keys.clone());
             let _ = view.set_theme(theme());
-            Pane::Shown { props: props.clone(), view: cx.new(|_| view) }
+            let failed = watch_failure(&view);
+            Pane::Shown { props: props.clone(), view: cx.new(|_| view), failed }
         }
         Err(error) => {
             tracing::warn!("webview: cannot start: {error}");
@@ -170,15 +193,34 @@ impl Webviews {
     /// still exists (in a tab or a layout), shown or not.
     pub fn sync<T: 'static>(&mut self, wanted: &[(String, Value)], alive: &HashSet<String>, window: &mut Window, cx: &mut Context<T>) {
         self.panes.retain(|slot, _| alive.contains(slot));
+        self.asked.retain(|slot, _| alive.contains(slot));
         self.shown = wanted.iter().map(|(slot, _)| slot.clone()).collect();
         for (slot, props) in wanted {
             // New, or its props changed: a new pane in its place (the old view goes with the old entry).
             if self.panes.get(slot).is_none_or(|pane| pane.props() != props) {
-                let pane = open(props, &self.tabs.0, &self.keys.0, window, cx);
+                let pane = open(props, self.asked.remove(slot), &self.tabs.0, &self.keys.0, window, cx);
                 self.panes.insert(slot.clone(), pane);
             }
         }
         self.apply(cx);
+    }
+
+    /// The page of `slot`, asked for again at `url`: taken to the anchor, or loaded again when it had failed.
+    pub fn show_again(&mut self, slot: &str, url: Url, cx: &mut App) {
+        match self.panes.get(slot) {
+            Some(Pane::Shown { view, failed, .. }) => {
+                if failed.replace(false) {
+                    view.update(cx, |view, _| view.load_url(url.as_str()));
+                } else if let Some(script) = crate::webview::anchor_script(&url) {
+                    let _ = view.read(cx).raw().evaluate_script(&script);
+                }
+            }
+            // Made, or tried again, when its tab is shown.
+            _ => {
+                self.panes.remove(slot);
+                self.asked.insert(slot.to_owned(), url);
+            }
+        }
     }
 
     /// The page is a child window above everything the app draws, so a dialog, a menu or an app

@@ -3648,7 +3648,8 @@ impl AppWindow {
             "tab" => {
                 // A page already open in a tab is shown again, never opened twice.
                 let open = self.owned_mods().into_iter().find(|(_, inst)| inst.name == crate::webview::MOD && crate::webview::shows(&inst.props, &url));
-                if let Some(tab) = open.and_then(|(slot, _)| self.model.tab_of(&slot).map(|t| t.id.clone())) {
+                if let Some((slot, tab)) = open.and_then(|(slot, _)| self.model.tab_of(&slot).map(|t| t.id.clone()).map(|tab| (slot, tab))) {
+                    self.webviews.show_again(&slot, url, cx);
                     return self.run_command("tab.select", json!({ "id": tab }), person, reply, window, cx);
                 }
                 self.run_command("tab.new", json!({ "mod": crate::webview::MOD, "props": props, "name": title }), person, reply, window, cx)
