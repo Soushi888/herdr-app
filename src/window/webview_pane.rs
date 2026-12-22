@@ -175,6 +175,7 @@ fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>,
         });
     match WebView::build(builder, window, cx) {
         Ok(view) => {
+            super::gtk_pump::start(cx);
             guard_navigations(&view, nav_current, nav_home, nav_tabs);
             forward_keys(&view, keys.clone());
             let _ = view.set_theme(theme());

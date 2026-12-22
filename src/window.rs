@@ -12,6 +12,8 @@ mod pane_drag;
 mod pane_size;
 mod titlebar;
 #[cfg(all(target_os = "linux", feature = "webview"))]
+mod gtk_pump;
+#[cfg(all(target_os = "linux", feature = "webview"))]
 mod webview_pane;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
