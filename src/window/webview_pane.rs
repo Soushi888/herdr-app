@@ -253,6 +253,13 @@ impl Webviews {
         self.keys.1.clone()
     }
 
+    /// The address `slot` shows now, its anchor included; the one it was asked for when the page has none yet.
+    pub fn address(&self, slot: &str, cx: &App) -> Option<String> {
+        let Pane::Shown { props, view, .. } = self.panes.get(slot)? else { return None };
+        let now = view.read(cx).raw().url().ok().filter(|url| Url::parse(url).is_ok_and(|url| url.scheme() != "about"));
+        now.or_else(|| props.get("url").and_then(Value::as_str).map(str::to_owned))
+    }
+
     pub fn owns(&self, slot: &str) -> bool {
         self.panes.contains_key(slot)
     }

@@ -3598,6 +3598,10 @@ impl AppWindow {
         if name == "webview.open" {
             return self.webview_open(&args, person, reply, window, cx);
         }
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        if name == "webview.browser" {
+            return self.webview_browser(&args, cx);
+        }
         if person {
             crate::telemetry::command(command.name);
         }
@@ -3656,6 +3660,24 @@ impl AppWindow {
             }
             direction @ ("right" | "down") => self.run_command("pane.split", json!({ "direction": direction, "mod": crate::webview::MOD, "props": props }), person, reply, window, cx),
             other => json!({ "error": format!("webview.open place is \"tab\", \"right\" or \"down\", not {other:?}") }),
+        }
+    }
+
+    /// `webview.browser`: the page a webview pane shows, in the system browser as well.
+    #[cfg(all(target_os = "linux", feature = "webview"))]
+    fn webview_browser(&self, args: &Value, cx: &App) -> Value {
+        let Some(slot) = Self::arg(args, "pane").map(str::to_owned).or_else(|| self.focused_pane.clone()) else {
+            return json!({ "error": "webview.browser needs a pane" });
+        };
+        let Some(address) = self.webviews.address(&slot, cx) else {
+            return json!({ "error": format!("{slot} shows no web page") });
+        };
+        match crate::webview::check(&address, &mods::home()) {
+            Ok(url) => {
+                crate::links::open(&crate::links::Target::Url(url.to_string()));
+                json!({ "ok": true })
+            }
+            Err(refusal) => json!({ "error": refusal.to_string() }),
         }
     }
 
