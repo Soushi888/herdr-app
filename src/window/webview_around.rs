@@ -23,7 +23,7 @@ const MOST_SAVED: usize = 10;
 const SPELL: Duration = Duration::from_secs(10);
 
 /// Listens to our script in `page`. `reloading` runs before a reload.
-pub fn listen(page: &WebView, zooms: async_channel::Sender<i32>, reloading: impl Fn() + 'static) {
+pub fn listen(page: &WebView, zooms: async_channel::Sender<i32>, reloading: impl Fn() + 'static, in_frame: Rc<Cell<Option<Instant>>>) {
     let Some(manager) = page.user_content_manager() else { return };
     manager.register_script_message_handler_in_world(WORLD, WORLD);
     manager.add_script(&UserScript::for_world(AROUND, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, WORLD, &[], &[]));
@@ -37,6 +37,7 @@ pub fn listen(page: &WebView, zooms: async_channel::Sender<i32>, reloading: impl
                 page.reload();
             }
             Some(Asked::Save(url)) => drop(page.download_uri(url)),
+            Some(Asked::InFrame) => in_frame.set(Some(Instant::now())),
             Some(Asked::Find) => page.evaluate_javascript("herdrFind()", Some(WORLD), None, Cancellable::NONE, |_| {}),
             None => {}
         }

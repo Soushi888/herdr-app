@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Keystroke, Window};
 use gpui_webview::WebView;
@@ -99,21 +100,31 @@ fn route(to: &str, current: &Url, home: &Path, tabs: &async_channel::Sender<Stri
 
 /// Decides the page's navigations ourselves, on the WebKitGTK view, instead of through wry's
 /// navigation handler, which sees only the URI. A navigation inside an iframe (a prototype board
-/// embeds apps that way) stays in its frame and is never routed: only the main frame's
-/// navigations go where `route` sends them. Each decision is logged with its frame and gesture.
-fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_channel::Sender<String>) {
+/// embeds apps that way) stays in its frame and is never routed: only the main frame's go where
+/// `route` sends them. WebKit names the frame only when the page did, so a link is known to be in a
+/// frame by the press before it (`in_frame`), and what a script or an iframe asks for is let through
+/// here and judged at its answer, which says whether it is for the page itself.
+fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_channel::Sender<String>, in_frame: Rc<Cell<Option<Instant>>>) {
     use webkit2gtk::glib::Cast;
-    use webkit2gtk::{NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecisionExt, URIRequestExt, WebViewExt};
-    use wry::WebViewExtUnix;
-    view.raw().webview().connect_decide_policy(move |_, decision, kind| {
+    use webkit2gtk::{NavigationPolicyDecision, NavigationPolicyDecisionExt, NavigationType, PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt, URIRequestExt, WebViewExt};
+    // The load under way is the page's own (opened, or loaded again), whatever address its server sends it on to.
+    let own = Cell::new(false);
+    web_page(view).connect_decide_policy(move |_, decision, kind| {
         if kind == PolicyDecisionType::Response {
-            // An answer no page can show, an archive or a spreadsheet, is a file to save.
-            let answer = decision.downcast_ref::<webkit2gtk::ResponsePolicyDecision>();
-            let file = answer.is_some_and(|a| a.is_main_frame_main_resource() && !a.is_mime_type_supported());
-            if file {
-                decision.download();
+            let Some(answer) = decision.downcast_ref::<ResponsePolicyDecision>() else { return false };
+            let Some(to) = answer.request().and_then(|r| r.uri()) else { return false };
+            if !answer.is_main_frame_main_resource() {
+                return false;
             }
-            return file;
+            if !answer.is_mime_type_supported() {
+                // An answer no page can show, an archive or a spreadsheet, is a file to save.
+                decision.download();
+            } else if own.take() || route(&to, &current, &home, &tabs) {
+                decision.use_();
+            } else {
+                decision.ignore();
+            }
+            return true;
         }
         if kind != PolicyDecisionType::NavigationAction {
             return false;
@@ -121,14 +132,26 @@ fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_ch
         let Some(nav) = decision.downcast_ref::<NavigationPolicyDecision>() else { return false };
         let Some(mut action) = nav.navigation_action() else { return false };
         let Some(to) = action.request().and_then(|r| r.uri()) else { return false };
-        let frame = action.frame_name();
-        tracing::info!("webview: navigation to {to} frame={frame:?} gesture={}", action.is_user_gesture());
-        // A reload is of the page itself, wherever its own script took its address since.
-        if frame.is_some() || action.navigation_type() == webkit2gtk::NavigationType::Reload {
+        let (frame, how) = (action.frame_name(), action.navigation_type());
+        let short: String = to.chars().take(200).collect();
+        tracing::info!("webview: navigation to {short} frame={frame:?} {how:?} gesture={}", action.is_user_gesture());
+        let link = matches!(how, NavigationType::LinkClicked | NavigationType::FormSubmitted | NavigationType::FormResubmitted);
+        let pressed_in_frame = link && in_frame.take().is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        let scheme = Url::parse(&to).map(|url| url.scheme().to_owned()).unwrap_or_default();
+        if how == NavigationType::Reload {
+            // The page itself, wherever its own script took its address since.
+            own.set(true);
             decision.use_();
-        } else if matches!(Url::parse(&to).as_ref().map(Url::scheme), Ok("blob" | "data")) {
+        } else if frame.is_some() || pressed_in_frame {
+            decision.use_();
+        } else if link && matches!(scheme.as_str(), "blob" | "data") {
             // A page saves what it drew (a figure, an export) through such an address, and shows nothing by one.
             decision.download();
+        } else if !link && matches!(scheme.as_str(), "http" | "https" | "blob" | "data" | "about") {
+            if !action.is_redirect() {
+                own.set(matches!(classify(&to, &current, &home), Link::SamePage));
+            }
+            decision.use_();
         } else if route(&to, &current, &home, &tabs) {
             decision.use_();
         } else {
@@ -241,13 +264,14 @@ fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>,
     match WebView::build(builder, window, cx) {
         Ok(view) => {
             super::gtk_pump::start(cx);
-            guard_navigations(&view, nav_current, nav_home, nav_tabs);
+            let in_frame = Rc::new(Cell::new(None));
+            guard_navigations(&view, nav_current, nav_home, nav_tabs, in_frame.clone());
             forward_keys(&view, keys.clone(), clipboard.get_or_insert_with(Clipboard::follow).clone());
             let _ = view.set_zoom(zoom);
             let _ = view.set_theme(theme());
             let failed = watch_failure(&view);
             let (inner, again) = (web_page(&view), failed.clone());
-            super::webview_around::listen(&inner, zooms, move || again.set(false));
+            super::webview_around::listen(&inner, zooms, move || again.set(false), in_frame);
             super::webview_around::report_downloads(&inner, saved);
             let focus = super::webview_focus::Focus::new(page(&view), cx.focus_handle());
             Pane::Shown { props: props.clone(), view: cx.new(|_| view), failed, focus }
@@ -382,7 +406,11 @@ impl Webviews {
                 continue;
             }
             match shape(view, now) {
-                Ok(()) => drop(self.cut.insert(slot.clone(), now)),
+                Ok(()) => {
+                    self.cut.insert(slot.clone(), now);
+                    // What a closed notification uncovers is bare until the page draws, which a still page does not do by itself.
+                    gtk::prelude::WidgetExt::queue_draw(&page(view));
+                }
                 Err(error) => tracing::warn!("webview: the page still covers the notifications: {error}"),
             }
         }

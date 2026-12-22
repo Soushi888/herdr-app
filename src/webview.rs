@@ -200,7 +200,11 @@ pub const AROUND: &str = r##"(() => {
     const link = !event.defaultPrevented && event.composedPath().find(e => e instanceof HTMLAnchorElement && e.hasAttribute('download'));
     if (link && link.origin === location.origin && link.protocol.startsWith('http')) { event.preventDefault(); say('save ' + link.href); }
   });
-  if (window !== top) return;
+  if (window !== top) {
+    // WebKit does not say which frame a link is in: a press in this one tells the app the link that follows is not the page's.
+    for (const type of ['click', 'submit']) addEventListener(type, () => say('in-frame'), true);
+    return;
+  }
 
   // Find in page. WebKit's own search also finds what is typed in our box, and moves the keyboard out of it.
   let bar, box, count, before, hits = [], at = 0;
@@ -315,6 +319,8 @@ pub const AROUND: &str = r##"(() => {
 pub enum Asked<'a> {
     /// A step of zoom, or the page's own size for 0.
     Zoom(i32),
+    /// The next link followed is one in a frame.
+    InFrame,
     /// The find box, from whichever frame.
     Find,
     Reload,
@@ -325,6 +331,7 @@ pub enum Asked<'a> {
 pub fn asked(message: &str) -> Option<Asked<'_>> {
     match message {
         "find" => Some(Asked::Find),
+        "in-frame" => Some(Asked::InFrame),
         "reload" => Some(Asked::Reload),
         _ => match message.split_once(' ')? {
             ("save", url) => Some(Asked::Save(url)),

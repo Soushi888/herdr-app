@@ -5625,7 +5625,9 @@ impl AppWindow {
     fn render_webview(&self, slot: &str, cx: &mut Context<Self>) -> AnyElement {
         let id = slot.to_owned();
         let handle = self.webviews.focus_handle(slot);
-        let el = div().size_full().when_some(handle.clone(), |el, handle| el.track_focus(&handle)).capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+        let el = div().size_full().relative().when_some(handle.clone(), |el, handle| el.track_focus(&handle));
+        // Over the page: the page's own area keeps a press from what is around it, and files are dropped on the app's window.
+        let over = div().absolute().inset_0().capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
             if let Some(handle) = &handle {
                 handle.focus(window, cx);
                 this.webviews.follow_focus(window);
@@ -5633,6 +5635,7 @@ impl AppWindow {
             if this.focused_pane.as_deref() != Some(id.as_str()) && this.model.tab_of(&id).is_some() {
                 this.model.focus_pane(&id);
                 this.focused_pane = Some(id.clone());
+                this.synced_model_pane = this.model.focused_pane();
                 this.publish(cx);
                 this.save();
                 cx.notify();
@@ -5640,15 +5643,14 @@ impl AppWindow {
         }));
         match self.webviews.body(slot) {
             Some(webview_pane::Body::Page(view)) => {
-                // Over the page, since the app's window is the one files are dropped on.
                 let (slot, page) = (slot.to_owned(), view.clone());
-                let files = div().absolute().inset_0().on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+                let over = over.on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
                     let (at, area) = (window.mouse_position(), page.read(cx).bounds());
                     let share = |from: Pixels, start: Pixels, length: Pixels| if length > px(0.) { ((from - start) / length).clamp(0., 1.) } else { 0. };
                     let (x, y) = (share(at.x, area.origin.x, area.size.width), share(at.y, area.origin.y, area.size.height));
                     this.webviews.dropped(&slot, paths.paths(), x, y, cx);
                 }));
-                el.relative().child(view.clone()).child(files).into_any_element()
+                el.child(view.clone()).child(over).into_any_element()
             }
             Some(webview_pane::Body::Refused(why)) => el
                 .flex()
@@ -5657,6 +5659,7 @@ impl AppWindow {
                 .p(settings::z(16.0))
                 .text_color(c("dim"))
                 .child(why.to_owned())
+                .child(over)
                 .into_any_element(),
             None => el.into_any_element(),
         }

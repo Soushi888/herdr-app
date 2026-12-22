@@ -30,9 +30,9 @@ impl Focus {
     /// Gives the page the keys, or takes them back. `app_active`: another program's focus is never touched.
     pub fn hold(&self, on: bool, app_active: bool) {
         if self.held.get() == Some(on) {
-            // Coming back to the app gives its own window the focus.
-            if on && app_active && gtk::grab_get_current().is_none() {
-                let _ = self.point_x(true);
+            // Coming back to the app gives its own window the focus, and gpui-webview gives the page's a press beside it.
+            if app_active && gtk::grab_get_current().is_none() {
+                let _ = self.point_x(on);
             }
             return;
         }
