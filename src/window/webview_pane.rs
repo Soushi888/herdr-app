@@ -39,6 +39,9 @@ pub enum Body<'a> {
 
 pub struct Webviews {
     panes: HashMap<String, Pane>,
+    /// The panes on screen, and whether something the app draws lies over them (`cover`).
+    shown: HashSet<String>,
+    covered: bool,
     /// Local pages the panes' links ask to open in a new tab. The webview callbacks run outside
     /// the window, so they queue the address here and the window opens the tab.
     tabs: (async_channel::Sender<String>, async_channel::Receiver<String>),
@@ -46,7 +49,7 @@ pub struct Webviews {
 
 impl Default for Webviews {
     fn default() -> Self {
-        Self { panes: HashMap::new(), tabs: async_channel::unbounded() }
+        Self { panes: HashMap::new(), shown: HashSet::new(), covered: false, tabs: async_channel::unbounded() }
     }
 }
 
@@ -138,30 +141,33 @@ impl Webviews {
     /// still exists (in a tab or a layout), shown or not.
     pub fn sync<T: 'static>(&mut self, wanted: &[(String, Value)], alive: &HashSet<String>, window: &mut Window, cx: &mut Context<T>) {
         self.panes.retain(|slot, _| alive.contains(slot));
-        let shown: HashSet<&str> = wanted.iter().map(|(slot, _)| slot.as_str()).collect();
-        for (slot, pane) in &self.panes {
-            if let Pane::Shown { view, .. } = pane
-                && !shown.contains(slot.as_str())
-                && view.read(cx).visible()
-            {
-                let _ = view.read(cx).set_visible(false);
+        self.shown = wanted.iter().map(|(slot, _)| slot.clone()).collect();
+        for (slot, props) in wanted {
+            // New, or its props changed: a new pane in its place (the old view goes with the old entry).
+            if self.panes.get(slot).is_none_or(|pane| pane.props() != props) {
+                let pane = open(props, &self.tabs.0, window, cx);
+                self.panes.insert(slot.clone(), pane);
             }
         }
-        for (slot, props) in wanted {
-            match self.panes.get(slot) {
-                // Same page: only bring it back if its tab was away.
-                Some(pane) if pane.props() == props => {
-                    if let Pane::Shown { view, .. } = pane
-                        && !view.read(cx).visible()
-                    {
-                        let _ = view.read(cx).set_visible(true);
-                    }
-                }
-                // Its props changed: a new pane in its place (the old view goes with the old entry).
-                _ => {
-                    let pane = open(props, &self.tabs.0, window, cx);
-                    self.panes.insert(slot.clone(), pane);
-                }
+        self.apply(cx);
+    }
+
+    /// The page is a child window above everything the app draws, so a dialog, a menu or an app
+    /// screen over it would be open and unseen: pages step aside while one is, and come back after.
+    pub fn cover(&mut self, covered: bool, cx: &mut App) {
+        if self.covered != covered {
+            self.covered = covered;
+            self.apply(cx);
+        }
+    }
+
+    fn apply(&self, cx: &mut App) {
+        for (slot, pane) in &self.panes {
+            let want = !self.covered && self.shown.contains(slot);
+            if let Pane::Shown { view, .. } = pane
+                && view.read(cx).visible() != want
+            {
+                let _ = view.read(cx).set_visible(want);
             }
         }
     }

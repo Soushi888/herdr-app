@@ -110,6 +110,26 @@ pub fn classify(target: &str, current: &Url, home: &Path) -> Link {
     }
 }
 
+/// The tab name of a page opened with none: its file name without `.html`, else its host and port.
+pub fn page_name(url: &Url) -> String {
+    let file = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or_default();
+    let stem = file.strip_suffix(".html").or_else(|| file.strip_suffix(".htm")).unwrap_or(file);
+    if !stem.is_empty() && stem != "index" {
+        return stem.replace("%20", " ");
+    }
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_owned(),
+        _ => "page".to_owned(),
+    }
+}
+
+/// Whether a webview pane with these props shows the page at `url`, whatever the anchor.
+pub fn shows(props: &Value, url: &Url) -> bool {
+    let shown = props.get("url").and_then(Value::as_str).and_then(|u| Url::parse(u).ok());
+    shown.is_some_and(|shown| without_fragment(&shown) == without_fragment(url))
+}
+
 fn without_fragment(url: &Url) -> Url {
     let mut url = url.clone();
     url.set_fragment(None);
@@ -131,6 +151,26 @@ mod tests {
 
     fn ok(raw: &str) -> bool {
         check(raw, &home()).is_ok()
+    }
+
+    #[test]
+    fn a_pane_shows_its_page_whatever_the_anchor() {
+        let page = Url::parse("http://127.0.0.1:4401/a.html#x").unwrap();
+        assert!(shows(&json!({ "url": "http://127.0.0.1:4401/a.html" }), &page));
+        assert!(!shows(&json!({ "url": "http://127.0.0.1:4401/b.html" }), &page));
+        assert!(!shows(&json!({}), &page));
+    }
+
+    #[test]
+    fn a_page_with_no_name_is_named_after_its_file() {
+        for (raw, name) in [
+            ("http://127.0.0.1:4401/pm/un-board.html#q-K3", "un-board"),
+            ("http://127.0.0.1:4401/un%20board.html", "un board"),
+            ("http://127.0.0.1:4401/", "127.0.0.1:4401"),
+            ("http://localhost/docs/index.html", "localhost"),
+        ] {
+            assert_eq!(page_name(&Url::parse(raw).unwrap()), name);
+        }
     }
 
     #[test]

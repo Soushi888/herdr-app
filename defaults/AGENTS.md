@@ -889,7 +889,7 @@ The main ones:
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - Webview (Linux builds made with the `webview` feature, on X11 or XWayland; `herdr.commands()`
   lists `webview.open` only there): `webview.open {url, place?, name?}` shows a page in a
-  webview pane, as a new tab (`place` `"tab"`, the default; named `name`, else the page's host)
+  webview pane, as a new tab (`place` `"tab"`, the default; named `name`, else the page's file; a page already open in a tab is shown again)
   or `"right"` / `"down"` of the focused pane. Only local pages open: `http(s)://127.0.0.1:<port>/`,
   `localhost`, `[::1]`, or a `file:` URL under the person's home. Any other address is refused
   with an error, and so is a link from the page to one. A mod can ask for the same pane with

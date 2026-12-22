@@ -1939,10 +1939,7 @@ impl AppWindow {
         #[cfg(all(target_os = "linux", feature = "webview"))]
         {
             let is_webview = |inst: &Instance| inst.name == crate::webview::MOD;
-            // The page is a child window above everything the app draws, so a dialog, a popup or an
-            // app screen over it would be open and unseen: pages step aside until it closes.
-            let covered = self.overlays.iter().any(|o| o.kind.modal_keys() || o.frame || o.id == "settings");
-            let shown: Vec<(String, Value)> = mods_visible.iter().filter(|(_, inst)| !covered && is_webview(inst)).map(|(slot, inst)| (slot.clone(), inst.props.clone())).collect();
+            let shown: Vec<(String, Value)> = mods_visible.iter().filter(|(_, inst)| is_webview(inst)).map(|(slot, inst)| (slot.clone(), inst.props.clone())).collect();
             let alive: HashSet<String> = owned.iter().filter(|(_, inst)| is_webview(inst)).map(|(slot, _)| slot.clone()).collect();
             self.webviews.sync(&shown, &alive, window, cx);
         }
@@ -3636,9 +3633,16 @@ impl AppWindow {
             Err(refusal) => return json!({ "error": refusal.to_string() }),
         };
         let props = json!({ "url": url.as_str() });
-        let title = Self::arg(args, "name").map(str::to_owned).unwrap_or_else(|| url.host_str().unwrap_or("page").to_owned());
+        let title = Self::arg(args, "name").map(str::to_owned).unwrap_or_else(|| crate::webview::page_name(&url));
         match Self::arg(args, "place").unwrap_or("tab") {
-            "tab" => self.run_command("tab.new", json!({ "mod": crate::webview::MOD, "props": props, "name": title }), person, reply, window, cx),
+            "tab" => {
+                // A page already open in a tab is shown again, never opened twice.
+                let open = self.owned_mods().into_iter().find(|(_, inst)| inst.name == crate::webview::MOD && crate::webview::shows(&inst.props, &url));
+                if let Some(tab) = open.and_then(|(slot, _)| self.model.tab_of(&slot).map(|t| t.id.clone())) {
+                    return self.run_command("tab.select", json!({ "id": tab }), person, reply, window, cx);
+                }
+                self.run_command("tab.new", json!({ "mod": crate::webview::MOD, "props": props, "name": title }), person, reply, window, cx)
+            }
             direction @ ("right" | "down") => self.run_command("pane.split", json!({ "direction": direction, "mod": crate::webview::MOD, "props": props }), person, reply, window, cx),
             other => json!({ "error": format!("webview.open place is \"tab\", \"right\" or \"down\", not {other:?}") }),
         }
@@ -4699,7 +4703,17 @@ impl AppWindow {
         } else {
             self.publish_shown_copies();
         }
+        self.cover_webviews(cx);
         cx.notify();
+    }
+
+    /// Webview pages step aside while a dialog, a popup or an app screen is open (`Webviews::cover`).
+    /// A toast or a movable window leaves them: it can stay for long, and the page is what is read.
+    fn cover_webviews(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        self.webviews.cover(self.overlays.iter().any(|o| o.kind.modal_keys() || (o.frame && o.kind != OverlayKind::Toast) || o.id == "settings"), cx);
+        #[cfg(not(all(target_os = "linux", feature = "webview")))]
+        let _ = cx;
     }
 
     fn peek_terminal(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -4759,6 +4773,7 @@ impl AppWindow {
             } else {
                 self.publish_shown_copies();
             }
+            self.cover_webviews(cx);
             // The keyboard never ends up nowhere: back to a dialog still open,
             // else the pane, else the window (where the app's keys work). A
             // window in the background had none to give back (one that had it:
