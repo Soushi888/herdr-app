@@ -4282,6 +4282,7 @@ dependencies = [
  "async-channel",
  "base64",
  "fancy-regex 0.19.2",
+ "gdkx11",
  "ghostty-sys",
  "gpui-base",
  "gpui-pre",
@@ -4319,6 +4320,7 @@ dependencies = [
  "webkit2gtk",
  "windows-sys 0.61.2",
  "winresource",
+ "x11rb",
 ]
 
 [[package]]

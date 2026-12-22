@@ -17,7 +17,7 @@ publish.workspace = true
 
 [features]
 # A webview pane for local pages (Linux, X11 or XWayland only): `webview.open`.
-webview = ["dep:gpui-webview", "dep:wry", "dep:webkit2gtk", "dep:gtk"]
+webview = ["dep:gpui-webview", "dep:wry", "dep:webkit2gtk", "dep:gtk", "dep:gdkx11", "dep:x11rb"]
 
 [dependencies]
 ghostty-sys = { path = "crates/ghostty-sys" }
@@ -67,6 +67,9 @@ wry = { package = "lb-wry", version = "0.53.3", optional = true }
 webkit2gtk = { version = "=2.0.1", features = ["v2_40"], optional = true }
 # The GTK wry uses, for the keys a page receives while it holds the keyboard.
 gtk = { version = "0.18.2", optional = true }
+# Notifications are drawn under a page, which is a window: its shape leaves them room.
+gdkx11 = { version = "0.18.2", optional = true }
+x11rb = { version = "0.13.2", features = ["shape"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

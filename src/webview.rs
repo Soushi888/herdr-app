@@ -159,6 +159,48 @@ pub fn app_key(pressed: &Pressed<'_>, bound: impl IntoIterator<Item = String>) -
     })
 }
 
+/// The page zooms a browser steps through.
+const ZOOMS: [f64; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+/// The zoom one step in or out of `now`, or the page's own size for a step of 0.
+pub fn zoomed(now: f64, step: i32) -> f64 {
+    match step {
+        0 => 1.0,
+        1.. => ZOOMS.into_iter().find(|z| *z > now + 0.001).unwrap_or(3.0),
+        _ => ZOOMS.into_iter().rev().find(|z| *z < now - 0.001).unwrap_or(0.5),
+    }
+}
+
+/// Whether a press is a browser's page zoom, which the page's script takes even when the app binds the same keys for itself.
+pub fn zoom_key(pressed: &Pressed<'_>) -> bool {
+    pressed.ctrl && !pressed.alt && matches!(pressed.typed, Some('+' | '=' | '-' | '0'))
+}
+
+/// Runs in every page: what a browser does around it. A page that handles the wheel or the key itself keeps it.
+pub const AROUND: &str = r#"(() => {
+  if (window !== top) return;
+  const zoom = (event, step) => { event.preventDefault(); window.ipc.postMessage('zoom ' + step); };
+  let turned = 0;
+  addEventListener('wheel', event => {
+    if (!event.ctrlKey || event.defaultPrevented || !event.deltaY) return;
+    event.preventDefault();
+    turned = Math.sign(turned) === Math.sign(event.deltaY) ? turned + event.deltaY : event.deltaY;
+    if (Math.abs(turned) >= 50) { zoom(event, turned < 0 ? 1 : -1); turned = 0; }
+  }, { passive: false });
+  addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.altKey || event.metaKey) return;
+    if (event.key === 'F5' || (event.ctrlKey && event.key.toLowerCase() === 'r')) { event.preventDefault(); location.reload(); }
+    else if (event.ctrlKey && (event.key === '+' || event.key === '=')) zoom(event, 1);
+    else if (event.ctrlKey && event.key === '-') zoom(event, -1);
+    else if (event.ctrlKey && event.key === '0') zoom(event, 0);
+  });
+})()"#;
+
+/// The step a page's message asks the zoom to take.
+pub fn zoom_asked(message: &str) -> Option<i32> {
+    message.strip_prefix("zoom ")?.parse().ok().filter(|step| (-1..=1).contains(step))
+}
+
 /// Whether a webview pane with these props shows the page at `url`, whatever the anchor.
 pub fn shows(props: &Value, url: &Url) -> bool {
     let shown = props.get("url").and_then(Value::as_str).and_then(|u| Url::parse(u).ok());
@@ -183,6 +225,14 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_page_zooms_by_a_browser_s_steps() {
+        assert_eq!([zoomed(1.0, 1), zoomed(1.1, -1), zoomed(1.75, 0), zoomed(3.0, 1), zoomed(0.5, -1)], [1.1, 1.0, 1.0, 3.0, 0.5]);
+        assert_eq!(["zoom 1", "zoom -1", "zoom 7", "hello"].map(zoom_asked), [Some(1), Some(-1), None, None]);
+        let press = |ctrl, alt, typed| Pressed { ctrl, alt, shift: false, name: "", typed: Some(typed) };
+        assert!(zoom_key(&press(true, false, '+')) && !zoom_key(&press(true, true, '+')) && !zoom_key(&press(false, false, '0')) && !zoom_key(&press(true, false, 'k')));
+    }
 
     fn home() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("herdr-webview-test-{}", std::process::id()));

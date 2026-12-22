@@ -18,6 +18,7 @@ use gpui_webview::WebView;
 use serde_json::Value;
 use url::Url;
 
+use super::webview_files::{self, Clipboard, Gesture};
 use crate::webview::{Link, Pressed, app_key, classify};
 
 enum Pane {
@@ -52,11 +53,20 @@ pub struct Webviews {
     tabs: (async_channel::Sender<String>, async_channel::Receiver<String>),
     /// The app's own keys, pressed while a page holds the keyboard.
     keys: (async_channel::Sender<Keystroke>, async_channel::Receiver<Keystroke>),
+    /// Steps of zoom the pages ask for, and the zoom they all have.
+    zooms: (async_channel::Sender<i32>, async_channel::Receiver<i32>),
+    zoom: f64,
+    /// Files the pages saved, or None for one that failed.
+    saved: (async_channel::Sender<Option<PathBuf>>, async_channel::Receiver<Option<PathBuf>>),
+    /// Where the app draws notifications, cut out of the pages, and what each page was last cut by.
+    cut: HashMap<String, [i32; 6]>,
+    /// Followed from the first page on.
+    clipboard: Option<Clipboard>,
 }
 
 impl Default for Webviews {
     fn default() -> Self {
-        Self { panes: HashMap::new(), shown: HashSet::new(), covered: false, asked: HashMap::new(), tabs: async_channel::unbounded(), keys: async_channel::unbounded() }
+        Self { panes: HashMap::new(), shown: HashSet::new(), covered: false, asked: HashMap::new(), tabs: async_channel::unbounded(), keys: async_channel::unbounded(), zooms: async_channel::unbounded(), zoom: 1.0, saved: async_channel::unbounded(), cut: HashMap::new(), clipboard: None }
     }
 }
 
@@ -106,6 +116,9 @@ fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_ch
         tracing::info!("webview: navigation to {to} frame={frame:?} gesture={}", action.is_user_gesture());
         if frame.is_some() {
             decision.use_();
+        } else if matches!(Url::parse(&to).as_ref().map(Url::scheme), Ok("blob" | "data")) {
+            // A page saves what it drew (a figure, an export) through such an address, and shows nothing by one.
+            decision.download();
         } else if route(&to, &current, &home, &tabs) {
             decision.use_();
         } else {
@@ -117,12 +130,12 @@ fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_ch
 
 /// Hands the app the keys bound everywhere, which the page's window would otherwise keep
 /// (`crate::webview::app_key`). The list is read at the press, so a change of keys.json counts at once.
-fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>) {
+fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>, clipboard: Clipboard) {
     use gtk::gdk::ModifierType;
     use gtk::glib::Propagation;
     use gtk::prelude::WidgetExt as _;
     use wry::WebViewExtUnix;
-    view.raw().webview().connect_key_press_event(move |_, event| {
+    view.raw().webview().connect_key_press_event(move |page, event| {
         let (state, key) = (event.state(), event.keyval());
         let name = key.to_lower().name();
         let pressed = Pressed {
@@ -132,6 +145,13 @@ fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>) {
             name: name.as_deref().unwrap_or_default(),
             typed: key.to_unicode(),
         };
+        let paste = (pressed.ctrl && !pressed.alt && !pressed.shift && pressed.name == "v") || (pressed.shift && !pressed.ctrl && !pressed.alt && pressed.name == "Insert");
+        if paste && clipboard.paste(page) {
+            return Propagation::Stop;
+        }
+        if crate::webview::zoom_key(&pressed) {
+            return Propagation::Proceed;
+        }
         // Plain typing never gets as far as reading the keys.
         let bound = std::iter::once(()).flat_map(|()| crate::keys::listing()).filter(|(section, ..)| section == "global").map(|(_, keys, _)| keys);
         match app_key(&pressed, bound) {
@@ -139,6 +159,30 @@ fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>) {
             _ => Propagation::Proceed,
         }
     });
+}
+
+/// Leaves out of a page's window the hole `[width, height, x, y, width, height]` asks for, or nothing for an empty one.
+/// Asked of X itself: GDK does nothing for a window it did not make.
+fn shape(view: &WebView, [width, height, x, y, w, h]: [i32; 6]) -> anyhow::Result<()> {
+    use gtk::glib::Cast as _;
+    use gtk::prelude::WidgetExt as _;
+    use wry::WebViewExtUnix;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+    use x11rb::protocol::xproto::{ClipOrdering, Rectangle};
+    let window = view.raw().webview().toplevel().and_then(|top| top.window()).and_then(|w| w.downcast::<gdkx11::X11Window>().ok());
+    let Some(window) = window else { anyhow::bail!("the page has no X window") };
+    let window = u32::try_from(window.xid())?;
+    let area = |x: i32, y: i32, w: i32, h: i32| anyhow::Ok(Rectangle { x: x.try_into()?, y: y.try_into()?, width: w.try_into()?, height: h.try_into()? });
+    let (x11, _) = x11rb::connect(None)?;
+    if w == 0 {
+        x11.shape_mask(SO::SET, SK::BOUNDING, window, 0, 0, x11rb::NONE)?.check()?;
+    } else {
+        x11.shape_rectangles(SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, window, 0, 0, &[area(0, 0, width, height)?])?.check()?;
+        x11.shape_rectangles(SO::SUBTRACT, SK::BOUNDING, ClipOrdering::UNSORTED, window, 0, 0, &[area(x, y, w, h)?])?.check()?;
+    }
+    x11.flush()?;
+    Ok(())
 }
 
 /// True once the page could not be loaded. A navigation this pane refused, or one cancelled by the
@@ -158,7 +202,7 @@ fn watch_failure(view: &WebView) -> Rc<Cell<bool>> {
     failed
 }
 
-fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>, keys: &async_channel::Sender<Keystroke>, window: &mut Window, cx: &mut App) -> Pane {
+fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>, keys: &async_channel::Sender<Keystroke>, zooms: &async_channel::Sender<i32>, zoom: f64, saved: &async_channel::Sender<Option<PathBuf>>, clipboard: &mut Option<Clipboard>, window: &mut Window, cx: &mut App) -> Pane {
     let home: PathBuf = crate::mods::home();
     let url = match crate::webview::props_url(props, &home) {
         Ok(url) => url,
@@ -166,18 +210,33 @@ fn open(props: &Value, asked: Option<Url>, tabs: &async_channel::Sender<String>,
     };
     let (nav_current, nav_home, nav_tabs) = (url.clone(), home.clone(), tabs.clone());
     let (window_current, window_tabs) = (url.clone(), tabs.clone());
+    let (zooms, saved) = (zooms.clone(), saved.clone());
     let builder = wry::WebViewBuilder::new()
         .with_url(asked.as_ref().unwrap_or(&url).as_str())
         // A page never gets a window of its own: the link goes where `route` sends it.
         .with_new_window_req_handler(move |to, _| {
             route(&to, &window_current, &home, &window_tabs);
             wry::NewWindowResponse::Deny
+        })
+        .with_initialization_script(crate::webview::AROUND)
+        .with_ipc_handler(move |message| {
+            if let Some(step) = crate::webview::zoom_asked(message.body()) {
+                let _ = zooms.try_send(step);
+            }
+        })
+        .with_download_started_handler(|_, path| {
+            *path = webview_files::download_to(path, &crate::mods::home());
+            true
+        })
+        .with_download_completed_handler(move |_, path, ok| {
+            let _ = saved.try_send(path.filter(|_| ok));
         });
     match WebView::build(builder, window, cx) {
         Ok(view) => {
             super::gtk_pump::start(cx);
             guard_navigations(&view, nav_current, nav_home, nav_tabs);
-            forward_keys(&view, keys.clone());
+            forward_keys(&view, keys.clone(), clipboard.get_or_insert_with(Clipboard::follow).clone());
+            let _ = view.set_zoom(zoom);
             let _ = view.set_theme(theme());
             let failed = watch_failure(&view);
             Pane::Shown { props: props.clone(), view: cx.new(|_| view), failed }
@@ -194,12 +253,13 @@ impl Webviews {
     /// still exists (in a tab or a layout), shown or not.
     pub fn sync<T: 'static>(&mut self, wanted: &[(String, Value)], alive: &HashSet<String>, window: &mut Window, cx: &mut Context<T>) {
         self.panes.retain(|slot, _| alive.contains(slot));
+        self.cut.retain(|slot, _| alive.contains(slot));
         self.asked.retain(|slot, _| alive.contains(slot));
         self.shown = wanted.iter().map(|(slot, _)| slot.clone()).collect();
         for (slot, props) in wanted {
             // New, or its props changed: a new pane in its place (the old view goes with the old entry).
             if self.panes.get(slot).is_none_or(|pane| pane.props() != props) {
-                let pane = open(props, self.asked.remove(slot), &self.tabs.0, &self.keys.0, window, cx);
+                let pane = open(props, self.asked.remove(slot), &self.tabs.0, &self.keys.0, &self.zooms.0, self.zoom, &self.saved.0, &mut self.clipboard, window, cx);
                 self.panes.insert(slot.clone(), pane);
             }
         }
@@ -252,6 +312,56 @@ impl Webviews {
     /// The app's keys pressed in a page, one per press.
     pub fn key_presses(&self) -> async_channel::Receiver<Keystroke> {
         self.keys.1.clone()
+    }
+
+    /// The steps of zoom the pages ask for.
+    pub fn zoom_requests(&self) -> async_channel::Receiver<i32> {
+        self.zooms.1.clone()
+    }
+
+    /// Zooms every page by a step, as they are all read by the same eyes.
+    pub fn zoom(&mut self, step: i32, cx: &App) {
+        self.zoom = crate::webview::zoomed(self.zoom, step);
+        for pane in self.panes.values() {
+            if let Pane::Shown { view, .. } = pane {
+                let _ = view.read(cx).set_zoom(self.zoom);
+            }
+        }
+    }
+
+    /// The files the pages saved.
+    pub fn saves(&self) -> async_channel::Receiver<Option<PathBuf>> {
+        self.saved.1.clone()
+    }
+
+    pub fn any_shown(&self) -> bool {
+        !self.shown.is_empty() && !self.covered
+    }
+
+    /// Cuts `hole`, where the app draws its notifications, out of the pages, which are windows above it.
+    pub fn cut(&mut self, hole: gpui::Bounds<gpui::Pixels>, scale: f32, cx: &App) {
+        for slot in &self.shown {
+            let Some(Pane::Shown { view, .. }) = self.panes.get(slot) else { continue };
+            let view = view.read(cx);
+            let (area, px) = (view.bounds(), |v: gpui::Pixels| (f32::from(v) * scale).round() as i32);
+            let over = area.intersect(&hole);
+            let hole = if over.is_empty() { [0; 4] } else { [px(over.origin.x - area.origin.x), px(over.origin.y - area.origin.y), px(over.size.width), px(over.size.height)] };
+            let now = [px(area.size.width), px(area.size.height), hole[0], hole[1], hole[2], hole[3]];
+            if self.cut.insert(slot.clone(), now) == Some(now) {
+                continue;
+            }
+            if let Err(error) = shape(view, now) {
+                tracing::warn!("webview: the page still covers the notifications: {error}");
+            }
+        }
+    }
+
+    /// Files dropped on `slot`, at a share of its width and height.
+    pub fn dropped(&self, slot: &str, paths: &[PathBuf], x: f32, y: f32, cx: &App) {
+        use wry::WebViewExtUnix;
+        if let Some(Pane::Shown { view, .. }) = self.panes.get(slot) {
+            webview_files::give(&view.read(cx).raw().webview(), Gesture::Drop(x, y), &webview_files::read(paths));
+        }
     }
 
     /// The address `slot` shows now, its anchor included; the one it was asked for when the page has none yet.

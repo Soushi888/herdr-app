@@ -14,6 +14,8 @@ mod titlebar;
 #[cfg(all(target_os = "linux", feature = "webview"))]
 mod gtk_pump;
 #[cfg(all(target_os = "linux", feature = "webview"))]
+mod webview_files;
+#[cfg(all(target_os = "linux", feature = "webview"))]
 mod webview_pane;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
@@ -834,6 +836,30 @@ impl AppWindow {
             w._tasks.push(cx.spawn_in(window, async move |_, cx| {
                 while let Ok(key) = keys.recv().await {
                     if cx.update(|window, cx| window.dispatch_keystroke(key, cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+            let zooms = w.webviews.zoom_requests();
+            w._tasks.push(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(step) = zooms.recv().await {
+                    if this.update(cx, |this, cx| this.webviews.zoom(step, cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+            let saves = w.webviews.saves();
+            w._tasks.push(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(path) = saves.recv().await {
+                    let note = match &path {
+                        Some(path) => json!({
+                            "title": format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                            "body": path.parent().unwrap_or(path).display().to_string(), "level": "info",
+                        }),
+                        None => json!({ "title": "The page's file was not saved", "body": "The download stopped before its end.", "level": "error" }),
+                    };
+                    let shown = this.update_in(cx, |this, window, cx| this.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": note }), window, cx));
+                    if shown.is_err() {
                         break;
                     }
                 }
@@ -5598,7 +5624,17 @@ impl AppWindow {
             }
         }));
         match self.webviews.body(slot) {
-            Some(webview_pane::Body::Page(view)) => el.child(view.clone()).into_any_element(),
+            Some(webview_pane::Body::Page(view)) => {
+                // Over the page, since the app's window is the one files are dropped on.
+                let (slot, page) = (slot.to_owned(), view.clone());
+                let files = div().absolute().inset_0().on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+                    let (at, area) = (window.mouse_position(), page.read(cx).bounds());
+                    let share = |from: Pixels, start: Pixels, length: Pixels| if length > px(0.) { ((from - start) / length).clamp(0., 1.) } else { 0. };
+                    let (x, y) = (share(at.x, area.origin.x, area.size.width), share(at.y, area.origin.y, area.size.height));
+                    this.webviews.dropped(&slot, paths.paths(), x, y, cx);
+                }));
+                el.relative().child(view.clone()).child(files).into_any_element()
+            }
             Some(webview_pane::Body::Refused(why)) => el
                 .flex()
                 .items_center()
@@ -5839,6 +5875,31 @@ impl AppWindow {
         }
     }
 
+    /// Tells the pages, which are windows above everything drawn here, where the notifications are.
+    #[cfg(all(target_os = "linux", feature = "webview"))]
+    fn measure_over_pages(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let this = cx.weak_entity();
+        self.webviews.any_shown().then(|| {
+            canvas(
+                move |bounds, window, cx| {
+                    let scale = window.scale_factor();
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |this, cx| this.webviews.cut(bounds, scale, cx));
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element()
+        })
+    }
+
+    #[cfg(not(all(target_os = "linux", feature = "webview")))]
+    fn measure_over_pages(&self, _: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
     fn render_overlays(&self, viewport: Size<Pixels>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut windows = Vec::new();
         let mut overlays = Vec::new();
@@ -5960,6 +6021,7 @@ impl AppWindow {
                         .children(toasts.into_iter().rev()),
                 ))
                 .children(update_pill_slot)
+                .children(self.measure_over_pages(cx))
                 .into_any_element(),
         );
         windows.extend(overlays);
