@@ -222,7 +222,7 @@ pub const AROUND: &str = r##"(() => {
     if (low.length === text.length && !/[^\0-\x7f]/.test(low)) return low;
     return text.replace(/[^\0-\x7f]/g, c => c.normalize('NFD')[0]).split('').map(c => c.toLowerCase()[0]).join('');
   };
-  // The visible text in one string as it reads, runs of space as one, a line break between blocks so that no match runs from
+  // The text shown, and the text in closed folds, in one string as it reads, runs of space as one, a line break between blocks so that no match runs from
   // one to the next; `who` and `where` say which text node, and where in it, each character is from.
   let page;
   const read = () => {
@@ -230,8 +230,8 @@ pub const AROUND: &str = r##"(() => {
     let text = '', last, space = true;
     const style = e => {
       if (!styles.has(e)) {
-        const s = getComputedStyle(e);
-        styles.set(e, { block: e.parentElement && s.display.startsWith('inline') ? style(e.parentElement).block : e, pre: s.whiteSpaceCollapse === 'preserve' || s.whiteSpace.startsWith('pre'), seen: e.checkVisibility({ visibilityProperty: true }) });
+        const s = getComputedStyle(e), above = e.parentElement && style(e.parentElement);
+        styles.set(e, { block: above && s.display.startsWith('inline') ? above.block : e, pre: s.whiteSpaceCollapse === 'preserve' || s.whiteSpace.startsWith('pre'), shown: s.display !== 'none' && (!above || above.shown), visible: s.visibility === 'visible' });
       }
       return styles.get(e);
     };
@@ -239,8 +239,8 @@ pub const AROUND: &str = r##"(() => {
     const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     for (let node; (node = walk.nextNode());) {
       if (!node.parentElement || node.parentElement === bar) continue;
-      const { block, pre, seen } = style(node.parentElement);
-      if (!seen) continue;
+      const { block, pre, shown, visible } = style(node.parentElement);
+      if (!shown || !visible) continue;
       const n = nodes.push(node) - 1, data = node.data;
       if (last && block !== last) { put('\n', n, 0); space = true; }
       last = block;
@@ -255,15 +255,21 @@ pub const AROUND: &str = r##"(() => {
   };
   const sheet = new CSSStyleSheet();
   sheet.replaceSync('::highlight(herdr-find){background:#ffe08a;color:#111}::highlight(herdr-here){background:#ff9632;color:#111}');
-  const clear = () => { hits = []; CSS.highlights.delete('herdr-find'); CSS.highlights.delete('herdr-here'); };
+  // Kept, and filled again each time: WebKit repaints a range added to or taken from a highlight, not a highlight replaced.
+  const all = new Highlight(), here = new Highlight();
+  here.priority = 1;
+  CSS.highlights.set('herdr-find', all);
+  CSS.highlights.set('herdr-here', here);
+  const clear = () => { hits = []; all.clear(); here.clear(); };
   const show = move => {
     count.textContent = !box.value ? '' : hits.length ? `${at + 1}/${hits.length}${hits.length === 999 ? '+' : ''}` : '0';
     if (!hits.length) return;
-    CSS.highlights.set('herdr-find', new Highlight(...hits));
-    const here = new Highlight(hits[at]);
-    here.priority = 1;
-    CSS.highlights.set('herdr-here', here);
-    if (move) hits[at].startContainer.parentElement?.scrollIntoView({ block: 'center', inline: 'nearest' });
+    here.clear();
+    here.add(hits[at]);
+    if (!move) return;
+    // As a browser does: a match in a closed fold opens it.
+    for (let e = hits[at].startContainer.parentElement; e; e = e.parentElement) if (e.localName === 'details') e.open = true;
+    hits[at].startContainer.parentElement?.scrollIntoView({ block: 'center', inline: 'nearest' });
   };
   const find = move => {
     const old = hits.length ? at : -1, words = plain(box.value).replace(/\s+/g, ' ');
@@ -274,6 +280,7 @@ pub const AROUND: &str = r##"(() => {
       range.setStart(page.nodes[page.who[i]], page.where[i]);
       range.setEnd(page.nodes[page.who[end]], page.where[end] + 1);
       hits.push(range);
+      all.add(range);
     }
     // From what is on screen, not from the top; and where it was when only the page changed.
     at = move ? Math.max(0, hits.findIndex(hit => hit.getBoundingClientRect().bottom > 0)) : Math.min(Math.max(old, 0), Math.max(hits.length - 1, 0));
@@ -333,7 +340,7 @@ pub const AROUND: &str = r##"(() => {
       before = document.activeElement;
       document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
       document.documentElement.append(bar);
-      watch.observe(document.body, { childList: true, characterData: true, subtree: true });
+      watch.observe(document.body, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['open', 'hidden', 'class', 'style'] });
     }
     box.focus(); box.select();
     if (box.value) find(true);

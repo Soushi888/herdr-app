@@ -45,14 +45,13 @@ pub fn listen(page: &WebView, zooms: async_channel::Sender<i32>, reloading: impl
 }
 
 /// Where a download goes, for wry's handler: it always answers WebKit first, with the folder the app was started in when the
-/// machine names no downloads folder. False past `MOST_SAVED`, and `refused` says so to `report_downloads`.
-pub fn place(home: PathBuf, refused: Rc<Cell<bool>>) -> impl FnMut(String, &mut PathBuf) -> bool {
+/// machine names no downloads folder. False past `MOST_SAVED`.
+pub fn place(home: PathBuf) -> impl FnMut(String, &mut PathBuf) -> bool {
     let mut recent = VecDeque::new();
     move |_, path| {
         *path = super::webview_files::download_to(path, &home);
         let kept = in_time(&mut recent, Instant::now());
         if !kept {
-            refused.set(true);
             tracing::warn!("webview: too many downloads at once, {} is not saved", path.display());
         }
         kept
@@ -61,15 +60,16 @@ pub fn place(home: PathBuf, refused: Rc<Cell<bool>>) -> impl FnMut(String, &mut 
 
 /// Tells `saved` where each download of the page went, or None for one that failed. Not through wry's handler, which calls
 /// every download failed once one has.
-pub fn report_downloads(page: &WebView, saved: async_channel::Sender<Option<PathBuf>>, refused: Rc<Cell<bool>>) {
+pub fn report_downloads(page: &WebView, saved: async_channel::Sender<Option<PathBuf>>) {
     let Some(context) = page.web_context() else { return };
     context.connect_download_started(move |_, download| {
         let (failed, quiet, saved) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)), saved.clone());
-        let (failure, hush, refused) = (failed.clone(), quiet.clone(), refused.clone());
+        let (failure, hush) = (failed.clone(), quiet.clone());
         download.connect_failed(move |_, error| {
             tracing::warn!("webview: a download was not saved: {error}");
             failure.set(true);
-            hush.set(refused.take());
+            // Only `place` cancels one: past `MOST_SAVED`.
+            hush.set(error.matches(webkit2gtk::DownloadError::CancelledByUser));
         });
         download.connect_finished(move |download| {
             if quiet.get() {

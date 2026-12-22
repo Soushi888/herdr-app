@@ -8,7 +8,7 @@
 //! other. This module owns the native views: it makes one when such a pane is shown, hides it while
 //! its tab is not shown, and drops it with its pane.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -162,6 +162,30 @@ fn guard_navigations(view: &WebView, current: Url, home: PathBuf, tabs: async_ch
     });
 }
 
+/// The keys a page was given, by the X server's clock: the time of the newest, and the keys of that instant. A key handed back
+/// is never newer, however many are on their way at once, so none is ever given a third time.
+#[derive(Default)]
+struct Given {
+    newest: Option<u32>,
+    keys: Vec<u16>,
+}
+
+impl Given {
+    fn is_new(&mut self, time: u32, key: u16) -> bool {
+        // The clock wraps after 49 days.
+        let later = self.newest.is_none_or(|newest| time.wrapping_sub(newest).cast_signed() > 0);
+        if later {
+            self.newest = Some(time);
+            self.keys.clear();
+        }
+        let new = later || (self.newest == Some(time) && !self.keys.contains(&key));
+        if new {
+            self.keys.push(key);
+        }
+        new
+    }
+}
+
 /// Hands the app the keys bound everywhere, which the page's window would otherwise keep
 /// (`crate::webview::app_key`). The list is read at the press, so a change of keys.json counts at once.
 fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>, clipboard: Clipboard) {
@@ -173,17 +197,9 @@ fn forward_keys(view: &WebView, keys: async_channel::Sender<Keystroke>, clipboar
     use wry::WebViewExtUnix;
     // Whether the key being given is new to the page, rather than one WebKit hands back.
     let fresh = Rc::new(Cell::new(false));
-    let (unread, given) = (fresh.clone(), RefCell::new(VecDeque::from([(0, 0); 64])));
+    let (unread, given) = (fresh.clone(), RefCell::new(Given::default()));
     view.raw().webview().connect_key_press_event(move |page, event| {
-        let this = (event.time(), event.hardware_keycode());
-        // Several, since two can be on their way back at once; none is ever given a third time.
-        let mut given = given.borrow_mut();
-        fresh.set(!given.contains(&this));
-        if fresh.get() {
-            given.pop_front();
-            given.push_back(this);
-        }
-        drop(given);
+        fresh.set(given.borrow_mut().is_new(event.time(), event.hardware_keycode()));
         let (state, key) = (event.state(), event.keyval());
         let name = key.to_lower().name();
         let pressed = Pressed {
@@ -281,8 +297,7 @@ fn open(props: &Value, asked: Option<Url>, focus: Option<gpui::FocusHandle>, tab
             route(&to, &window_current, &home, &window_tabs);
             wry::NewWindowResponse::Deny
         });
-    let refused = Rc::new(Cell::new(false));
-    let builder = builder.with_download_started_handler(super::webview_around::place(crate::mods::home(), refused.clone()));
+    let builder = builder.with_download_started_handler(super::webview_around::place(crate::mods::home()));
     match WebView::build(builder, window, cx) {
         Ok(view) => {
             super::gtk_pump::start(cx);
@@ -294,7 +309,7 @@ fn open(props: &Value, asked: Option<Url>, focus: Option<gpui::FocusHandle>, tab
             let failed = watch_failure(&view);
             let (inner, again) = (web_page(&view), failed.clone());
             super::webview_around::listen(&inner, zooms, move || again.set(false), in_frame);
-            super::webview_around::report_downloads(&inner, saved, refused);
+            super::webview_around::report_downloads(&inner, saved);
             let focus = super::webview_focus::Focus::new(page(&view), focus.unwrap_or_else(|| cx.focus_handle()));
             Pane::Shown { props: props.clone(), view: cx.new(|_| view), failed, focus }
         }
@@ -475,5 +490,29 @@ impl Webviews {
             Pane::Shown { view, .. } => Body::Page(view),
             Pane::Refused { why, .. } => Body::Refused(why),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Given;
+
+    #[test]
+    fn a_key_handed_back_is_never_new_however_many_are_on_their_way() {
+        let mut given = Given::default();
+        for time in 0..500 {
+            assert!(given.is_new(time, 38));
+        }
+        assert!((0..500).all(|time| !given.is_new(time, 38)));
+        assert!(given.is_new(499, 39), "another key of the same instant is new");
+        assert!(!given.is_new(499, 39));
+    }
+
+    #[test]
+    fn the_clock_of_the_x_server_may_wrap() {
+        let mut given = Given::default();
+        assert!(given.is_new(u32::MAX - 1, 38));
+        assert!(given.is_new(3, 38));
+        assert!(!given.is_new(u32::MAX - 1, 38));
     }
 }
